@@ -1,0 +1,20 @@
+import pytest
+import torch
+
+from farabi.gpu.meter import VramMeter, tokens_per_second
+
+
+def test_tokens_per_second():
+    assert tokens_per_second(100, 4.0) == 25.0
+
+
+def test_tokens_per_second_zero_time_is_zero():
+    assert tokens_per_second(100, 0.0) == 0.0
+
+
+@pytest.mark.gpu
+def test_vram_meter_measures_peak_of_an_allocation():
+    with VramMeter() as m:
+        x = torch.empty(64 * 2**20, dtype=torch.uint8, device="cuda")  # 64 MiB
+        del x
+    assert 64 <= m.peak_mib < 1024
