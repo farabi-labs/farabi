@@ -1,0 +1,36 @@
+[project]
+name = "farabi"
+version = "0.1.0"
+description = "A micro-lab for local frontier intelligence: taking the LLM apart on an 8 GB GPU."
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "torch",
+    "transformers",
+    "datasets",
+    "accelerate",
+    "bitsandbytes",
+    "pyyaml",
+    "numpy",
+]
+
+[project.scripts]
+farabi = "farabi.cli:main"
+
+[dependency-groups]
+dev = ["pytest"]
+
+[build-system]
+requires = ["uv_build>=0.12.0,<0.13.0"]
+build-backend = "uv_build"
+
+[[tool.uv.index]]
+name = "pytorch-cu134"
+url = "https://download.pytorch.org/whl/cu134"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu134" }
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["gpu: needs the CUDA GPU (deselect with -m 'not gpu')"]

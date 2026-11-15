@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+*.pt
+*.safetensors
+*.gguf
+data/
+checkpoints/
+.farabi/
+.pytest_cache/
