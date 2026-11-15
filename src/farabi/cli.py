@@ -21,6 +21,8 @@ def _add_eval(sub) -> None:
     p = sub.add_parser("eval", help="score one model on the evaluation suites")
     p.add_argument("--model", required=True, help="Hugging Face model id")
     p.add_argument("--precision", required=True, choices=["bf16", "8bit", "4bit"])
+    p.add_argument("--decoding", default="greedy", choices=["greedy", "sample"],
+                   help="greedy repeats exactly (default); sample uses the model's own settings, seeded")
     p.add_argument("--suites", default="toolcall,sandbox,reasoning", help="comma-separated suites")
     p.add_argument("--split", default="dev", choices=["dev", "heldout"])
     p.add_argument("--final", action="store_true", help="required for the held-out split; the run is logged")
@@ -39,15 +41,16 @@ def _eval(args) -> int:
     suites = [s.strip() for s in args.suites.split(",") if s.strip()]
     try:
         report = run_eval(
-            lambda: HFGenerator(args.model, args.precision), suites, args.split, args.final, args.card, args.data_dir
+            lambda: HFGenerator(args.model, args.precision, args.decoding), suites, args.split, args.final, args.card, args.data_dir
         )
     except HeldOutRefused as e:
         print(f"farabi eval: {e}", file=sys.stderr)
         return 2
+    label = f"{args.model}@{args.precision}" + ("+sample" if args.decoding == "sample" else "")
     if args.out is not None:
-        save_report(report, f"{args.model}@{args.precision}", args.split, args.out)
+        save_report(report, label, args.split, args.out)
     print(json.dumps({
-        "model": f"{args.model}@{args.precision}",
+        "model": label,
         "split": args.split,
         "status": report.status,
         "notes": report.notes,

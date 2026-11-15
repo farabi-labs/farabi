@@ -114,8 +114,17 @@ def run_eval(
         if gen is not None:
             if split == "heldout":
                 _log_heldout(gen.name, card_id)
-            for suite in suites:
-                scores[suite] = _run_suite(suite, gen, data[suite])
+            try:
+                for suite in suites:
+                    scores[suite] = _run_suite(suite, gen, data[suite])
+            except Exception as e:  # e.g. CUDA out of memory at long context: leave a record, then fail loudly
+                if card_path is not None:
+                    hours = (time.monotonic() - start) / 3600
+                    record_result(card_path, Result(
+                        "failed", {}, None, None, hours, f"{gen.name}: {type(e).__name__}: {e}", None,
+                        hardware_profile(),
+                    ))
+                raise
         gpu_hours = (time.monotonic() - start) / 3600
 
     if failure is not None:

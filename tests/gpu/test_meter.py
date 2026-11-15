@@ -17,4 +17,4 @@ def test_vram_meter_measures_peak_of_an_allocation():
     with VramMeter() as m:
         x = torch.empty(64 * 2**20, dtype=torch.uint8, device="cuda")  # 64 MiB
         del x
-    assert 64 <= m.peak_mib < 1024
+    assert 64 <= m.allocated_mib <= m.peak_mib < 1024

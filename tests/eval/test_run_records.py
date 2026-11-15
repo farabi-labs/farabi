@@ -55,3 +55,14 @@ def test_saved_reports_feed_the_paired_bootstrap(tmp_path, monkeypatch):
     assert a["scores"]["reasoning"] == report.scores["reasoning"]
     assert paired_bootstrap(a["scores"]["reasoning"], b["scores"]["reasoning"]).mean_diff == 0
     assert a["hardware"]["torch"]
+
+
+def test_crash_after_load_leaves_a_failed_result_and_still_raises(tmp_path, monkeypatch):
+    import pytest
+
+    card = _card(tmp_path)
+    monkeypatch.setattr(run_mod, "LOCK_PATH", tmp_path / "gpu.lock")
+    with pytest.raises(IndexError):  # an empty script: the generator fails on the first item
+        run_eval(lambda: FakeGenerator([]), ["reasoning"], "dev", False, card, TINY)
+    result = load_card(card).result
+    assert result.status == "failed" and "IndexError" in result.notes

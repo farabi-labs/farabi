@@ -16,6 +16,9 @@ __all__ = ["SMOKE_MODEL", "HFGenerator", "ModelLoadError"]
 SMOKE_MODEL = "Qwen/Qwen2.5-0.5B-Instruct"
 
 Precision = Literal["bf16", "8bit", "4bit"]
+# "greedy" always takes the most likely token, so a run repeats exactly. "sample" uses the
+# model's own generation_config, seeded. How the distribution is read is Axis C; this is the baseline.
+Decoding = Literal["greedy", "sample"]
 
 # Tag pairs seen in chat templates, checked in order; DEFAULT_TAGS when none appear.
 TAG_PAIRS = [("<tool_call>", "</tool_call>"), ("<|tool_call_start|>", "<|tool_call_end|>")]
@@ -43,9 +46,12 @@ def tool_tags(chat_template: str | None) -> tuple[str, str]:
 
 
 class HFGenerator:
-    def __init__(self, model_id: str, precision: Precision) -> None:
+    def __init__(self, model_id: str, precision: Precision, decoding: Decoding = "greedy") -> None:
         kwargs = _load_kwargs(precision)
-        self.name = f"{model_id}@{precision}"
+        if decoding not in ("greedy", "sample"):
+            raise ValueError(f"decoding must be greedy or sample, not {decoding!r}")
+        self.decoding = decoding
+        self.name = f"{model_id}@{precision}" + ("+sample" if decoding == "sample" else "")
         try:
             with gpu_slot(f"load:{self.name}"):
                 self.tokenizer = AutoTokenizer.from_pretrained(model_id)
@@ -64,7 +70,7 @@ class HFGenerator:
     def generate(
         self, messages: list[dict], tools: list[dict] | None, max_new_tokens: int, seed: int
     ) -> GenResult:
-        """Decodes with the model's own generation_config, seeded so a run can be repeated."""
+        """Greedy by default; with decoding="sample", the model's own generation_config, seeded."""
         with gpu_slot(f"generate:{self.name}"):
             inputs = self.tokenizer.apply_chat_template(
                 messages, tools=tools, add_generation_prompt=True, return_tensors="pt", return_dict=True
@@ -72,8 +78,12 @@ class HFGenerator:
             torch.manual_seed(seed)
             start = time.perf_counter()
             with torch.inference_mode():
+                # Greedy must also clear the sampling knobs, or transformers warns that they are unused.
+                mode = {} if self.decoding == "sample" else {
+                    "do_sample": False, "temperature": None, "top_p": None, "top_k": None,
+                }
                 out = self.model.generate(
-                    **inputs, max_new_tokens=max_new_tokens, pad_token_id=self.tokenizer.pad_token_id
+                    **inputs, max_new_tokens=max_new_tokens, pad_token_id=self.tokenizer.pad_token_id, **mode
                 )
             torch.cuda.synchronize()
             seconds = time.perf_counter() - start
