@@ -1,0 +1,57 @@
+import json
+from pathlib import Path
+
+from farabi.cards.leaderboard import build_leaderboard
+from farabi.cards.schema import ExperimentCard, Result, load_card, save_card
+from farabi.eval import run as run_mod
+from farabi.eval.run import run_eval, save_report
+from farabi.eval.stats import paired_bootstrap
+from farabi.models.fake import FakeGenerator
+
+TINY = Path(__file__).parent / "fixtures" / "tiny"
+
+
+def _card(tmp_path) -> Path:
+    path = tmp_path / "exp" / "card.yaml"
+    save_card(ExperimentCard("exp", "farabi-0", "baseline", "measure", "h", "c", "m", "w", 1.0, None, None), path)
+    return path
+
+
+def _run(tmp_path, monkeypatch, card=None):
+    monkeypatch.setattr(run_mod, "LOCK_PATH", tmp_path / "gpu.lock")
+    n = sum(1 for _ in (TINY / "reasoning.jsonl").open())
+    return run_eval(lambda: FakeGenerator(["no idea"] * n), ["reasoning"], "dev", False, card, TINY)
+
+
+def test_successful_run_records_a_measured_result_with_hardware(tmp_path, monkeypatch):
+    card = _card(tmp_path)
+    report = _run(tmp_path, monkeypatch, card)
+    result = load_card(card).result
+    assert result.status == "measured"
+    assert result.scores == {"dev/reasoning": report.means["reasoning"]}
+    assert result.hardware["ram_gb"] > 0
+
+
+def test_measured_is_not_shown_as_a_tie(tmp_path, monkeypatch):
+    _run(tmp_path, monkeypatch, _card(tmp_path))
+    board = build_leaderboard(tmp_path)
+    assert "| measured |" in board and "| tie |" not in board
+
+
+def test_card_written_before_the_hardware_field_still_loads(tmp_path):
+    path = _card(tmp_path)
+    text = path.read_text().replace("result: null", "")
+    text += "result:\n  status: win\n  scores: {}\n  peak_vram_mib: null\n  tokens_per_s: null\n"
+    text += "  gpu_hours: 0.1\n  notes: old\n  verified_by: null\n"
+    path.write_text(text)
+    assert load_card(path).result.hardware is None
+
+
+def test_saved_reports_feed_the_paired_bootstrap(tmp_path, monkeypatch):
+    report = _run(tmp_path, monkeypatch)
+    save_report(report, "fake@bf16", "dev", tmp_path / "a.json")
+    save_report(report, "fake@bf16", "dev", tmp_path / "b.json")
+    a, b = (json.loads((tmp_path / f).read_text()) for f in ("a.json", "b.json"))
+    assert a["scores"]["reasoning"] == report.scores["reasoning"]
+    assert paired_bootstrap(a["scores"]["reasoning"], b["scores"]["reasoning"]).mean_diff == 0
+    assert a["hardware"]["torch"]

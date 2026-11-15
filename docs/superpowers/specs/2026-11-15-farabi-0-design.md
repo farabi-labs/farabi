@@ -16,6 +16,27 @@ tools, and carry a task across several steps.
 The work is carried out by Opus 5.5 agents orchestrated by Fable 5.2. Testing
 that way of working is itself part of the purpose.
 
+### The ultimate vision (owner's words, 2026-11-15)
+
+"People being able to take the model itself and transform it to their own
+infra." The 8 GB laptop is the first target, not the only one. Learning how a
+model reaches the edge at the bare minimum is what makes that possible.
+
+What this changes in the lab (orchestrator's reading):
+
+- The product is the **method** as much as the model. Each win is recorded as
+  a transformation someone else could re-run on their own model and hardware,
+  not only as a set of weights.
+- The hardware is an **input**, not a constant. Every result records the
+  machine it was measured on (VRAM, system RAM, disk, GPU). The 8 GB limit is
+  written as one profile, so a 4 GB or 16 GB profile can be added later
+  without rewriting the lab.
+- Findings are stated as trade-offs where possible ("this much VRAM buys this
+  much capability at this precision"), because a curve transfers to other
+  machines and a single number does not.
+- Nothing in the lab may depend on a tool or format that only works on this
+  one machine.
+
 ### The thesis (orchestrator's framing, to be tested, not assumed)
 
 VRAM limits how many **parameters** a model can hold. It does not limit how much
@@ -43,6 +64,23 @@ The machine has 684 GB of disk against 8 GB of VRAM, so this is the largest
 untapped ratio on the hardware. The first Axis D experiment is a measurement,
 not a build: how sparse are the donor's activations already, and how
 predictable is which part fires?
+
+### Weight precision is part of the architecture (owner's decision)
+
+Whether to quantize is not a packaging step at the end. It is a design choice
+studied like any other. At a fixed 8 GB, precision trades directly against
+size: raw BF16 weights hold the fewest parameters at full fidelity, FP8 holds
+about twice as many, and 4-bit about four times as many. Which wins for agent
+work, a smaller model held exactly or a larger one held coarsely, is an open
+question the lab measures. So:
+
+- No precision is the default anywhere in the lab. Every run names its own.
+- Donor baselines are taken at every precision that fits.
+- Raw FP8 weights on the GPU are a slated experiment. The loader for them is
+  part of that experiment, since it is not an off-the-shelf path.
+- Precision can differ by component (for example attention in BF16, MLPs
+  coarser). That is an Axis D question: what must be held exactly, and what
+  need not be.
 
 ## Two tracks
 
@@ -184,7 +222,7 @@ in the repo; the leaderboard is generated from them.
 | 2. Slate | Orchestrator picks donor and experiment slate; donor baseline is measured | baseline | **Yes: slate and donor shown to owner** |
 | 3. Probes | Rung 1 experiments, serial on GPU | minutes each | report only |
 | 4. Surgery | Rung 2 and 3 for the winners | hours | only if a job exceeds the budget rules |
-| 5. Assemble | Combine winners into Farabi-0, quantize, wire the tool loop, full eval vs donor, independent verifier re-run | hours | — |
+| 5. Assemble | Combine winners into Farabi-0 at the precision the experiments chose, wire the tool loop, full eval vs donor, independent verifier re-run | hours | — |
 | 6. Report | What was tried, what won, what failed, how the workflow behaved | none | **Yes: results** |
 
 The workflow is dynamic: what Phase 3 runs depends on what Phase 1 finds, and
@@ -218,10 +256,10 @@ A held-out split is never used for training or for picking between variants.
 
 Three baselines are measured on the same harness:
 
-- **D-quant:** the donor, quantized to the same format and VRAM as Farabi-0.
-- **D-tuned:** D-quant plus the same tool-use adapter training Farabi-0 gets.
+- **D-base:** the donor at the same weight precision and VRAM as Farabi-0.
+- **D-tuned:** D-base plus the same tool-use adapter training Farabi-0 gets.
   This is the control that matters: an architectural change only counts as a
-  win if it beats D-tuned. Beating D-quant alone could be the tuning, not the
+  win if it beats D-tuned. Beating D-base alone could be the tuning, not the
   architecture.
 - **D-time:** D-tuned given the same wall-clock time per task as Farabi-0, and
   allowed to spend it on plain test-time tricks (several samples, pick the
@@ -277,5 +315,4 @@ evaluation leakage. The agents write code and analysis, not training examples.
 
 - Exact libraries, repo layout, and the queue's implementation.
 - Which specific benchmarks fill the evaluation slots (from the Phase 1 scout).
-- Quantization format for the final model.
 - The micro-bench's training corpus and its exact model sizes.

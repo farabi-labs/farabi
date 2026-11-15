@@ -1,12 +1,75 @@
 """Command-line entry point. Subcommands are registered by the modules that own them."""
 
 import argparse
+import json
+import sys
+from pathlib import Path
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="farabi", description="Farabi micro-lab")
-    parser.add_subparsers(dest="command")
+    sub = parser.add_subparsers(dest="command")
+    _add_eval(sub)
+    _add_leaderboard(sub)
+    from farabi.micro.train import register_cli
+
+    register_cli(sub)
     return parser
+
+
+def _add_eval(sub) -> None:
+    p = sub.add_parser("eval", help="score one model on the evaluation suites")
+    p.add_argument("--model", required=True, help="Hugging Face model id")
+    p.add_argument("--precision", required=True, choices=["bf16", "8bit", "4bit"])
+    p.add_argument("--suites", default="toolcall,sandbox,reasoning", help="comma-separated suites")
+    p.add_argument("--split", default="dev", choices=["dev", "heldout"])
+    p.add_argument("--final", action="store_true", help="required for the held-out split; the run is logged")
+    p.add_argument("--card", type=Path, help="experiments/<id>/card.yaml; the measured result (or a load failure) is recorded on it")
+    p.add_argument("--data-dir", type=Path, default=Path("data/eval"),
+                   help="holds toolcall.jsonl, reasoning.jsonl and sandbox.json (default: data/eval)")
+    p.add_argument("--out", type=Path, help="write the full report with per-item scores to this JSON file;"
+                   " needed to compare two runs with the paired bootstrap")
+    p.set_defaults(func=_eval)
+
+
+def _eval(args) -> int:
+    from farabi.eval.run import HeldOutRefused, run_eval, save_report
+    from farabi.models.hf import HFGenerator
+
+    suites = [s.strip() for s in args.suites.split(",") if s.strip()]
+    try:
+        report = run_eval(
+            lambda: HFGenerator(args.model, args.precision), suites, args.split, args.final, args.card, args.data_dir
+        )
+    except HeldOutRefused as e:
+        print(f"farabi eval: {e}", file=sys.stderr)
+        return 2
+    if args.out is not None:
+        save_report(report, f"{args.model}@{args.precision}", args.split, args.out)
+    print(json.dumps({
+        "model": f"{args.model}@{args.precision}",
+        "split": args.split,
+        "status": report.status,
+        "notes": report.notes,
+        "suites": {s: {"n": len(v), "mean": round(report.means[s], 4)} for s, v in report.scores.items()},
+        "peak_vram_mib": round(report.peak_vram_mib, 1),
+        "tokens_per_s": round(report.tokens_per_s, 1),
+        "gpu_hours": round(report.gpu_hours, 4),
+    }, indent=2))
+    return 0 if report.status == "ok" else 1
+
+
+def _add_leaderboard(sub) -> None:
+    p = sub.add_parser("leaderboard", help="write LEADERBOARD.md from experiments/*/card.yaml")
+    p.set_defaults(func=_leaderboard)
+
+
+def _leaderboard(args) -> int:
+    from farabi.cards.leaderboard import build_leaderboard
+
+    Path("LEADERBOARD.md").write_text(build_leaderboard(Path("experiments")))
+    print("wrote LEADERBOARD.md")
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:

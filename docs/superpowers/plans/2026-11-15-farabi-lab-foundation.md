@@ -6,7 +6,7 @@
 
 **Architecture:** One Python package, `farabi`, with small single-purpose modules. Every GPU job passes through one file lock. Every experiment is a YAML card written before it runs; the leaderboard is generated from the cards. Models are reached only through one `Generator` interface, so the harness never knows whether it is scoring a donor, a modified donor, or a micro-bench model.
 
-**Tech Stack:** Python 3.12 (pinned with `uv`), PyTorch with a CUDA build that supports the RTX 5070, Hugging Face `transformers` + `datasets`, `bitsandbytes` for quantized loading, `pyyaml`, `numpy`, `pytest`.
+**Tech Stack:** Python 3.12 (pinned with `uv`), PyTorch with a CUDA build that supports the RTX 5070, Hugging Face `transformers` + `datasets`, `bitsandbytes` for the quantized precisions, `pyyaml`, `numpy`, `pytest`.
 
 **Spec:** `docs/superpowers/specs/2026-11-15-farabi-0-design.md`
 
@@ -227,7 +227,7 @@ def test_reasoning_guard_boundary():
   - `class Generator(Protocol)`: `generate(self, messages: list[dict], tools: list[dict] | None, max_new_tokens: int, seed: int) -> GenResult`; attribute `name: str`.
   - `FakeGenerator(script: list[str])`: returns scripted raw outputs in order, parsed by the same parser as real models.
   - `parse_tool_calls(raw: str) -> tuple[list[ToolCall], bool]`: second value is `malformed`.
-  - `HFGenerator(model_id: str, quant: Literal["none","8bit","4bit"] = "4bit")`: uses the tokenizer's own chat template with `tools=`.
+  - `HFGenerator(model_id: str, precision: Literal["bf16","8bit","4bit"])`: `precision` is required and has no default, because how weights are held on the GPU is an architectural choice under study, not a setting. `"bf16"` loads raw weights; the other two load through `bitsandbytes`. `name` includes the precision (for example `model-id@bf16`). Earlier drafts called this parameter `quant`. Uses the tokenizer's own chat template with `tools=`.
   - `class ModelLoadError(Exception)`: raised by `HFGenerator` on out-of-memory or missing weights, carrying the reason.
 
 - [ ] **Step 1: Write the failing tests**
@@ -246,7 +246,7 @@ def test_fake_generator_exhausted_raises_index_error():
 
 @pytest.mark.gpu
 def test_hf_generator_generates_and_reports_tokens():
-    g = HFGenerator(SMOKE_MODEL, quant="none")
+    g = HFGenerator(SMOKE_MODEL, precision="bf16")
     r = g.generate([{"role":"user","content":"Say hi."}], None, 8, seed=0)
     assert 0 < r.n_tokens <= 8 and r.seconds > 0
 @pytest.mark.gpu
@@ -347,8 +347,8 @@ def test_malformed_call_is_counted_and_loop_continues(tmp_path):
 - Produces:
   - Reasoning item format: `{"id", "question", "answer", "split"}`; `score_answer(text: str, gold: str) -> float` (extracts the last number or the last option letter in `text`).
   - `run_eval(gen_factory: Callable[[], Generator], suites: list[str], split: str, final: bool, card_path: Path | None, data_dir: Path) -> EvalReport` with `EvalReport(scores: dict[str, list[float]], means: dict[str, float], peak_vram_mib, tokens_per_s, gpu_hours, status)`.
-  - CLI: `farabi eval --model <hf-id> --quant 4bit --suites toolcall,sandbox,reasoning --split dev [--final] [--card experiments/<id>/card.yaml]`.
-  - `farabi leaderboard` writes `LEADERBOARD.md`.
+  - CLI: `farabi eval --model <hf-id> --precision <bf16|8bit|4bit> --suites toolcall,sandbox,reasoning --split dev [--final] [--card experiments/<id>/card.yaml]`.
+  - `--precision` is required; there is no default. `farabi leaderboard` writes `LEADERBOARD.md`.
   - Rule: `split == "heldout"` without `final=True` raises `HeldOutRefused`. Every held-out run appends a line to `experiments/heldout_log.jsonl` (time, model name, card id).
   - Rule: `ModelLoadError` from the factory yields `EvalReport(status="failed")` and, when a card is given, a `Result(status="failed", notes=<reason>)` on it.
 
@@ -369,7 +369,7 @@ def test_run_eval_takes_the_gpu_slot(tmp_path):           # current_holder() is 
 
 @pytest.mark.gpu
 def test_end_to_end_smoke_on_smoke_model(tmp_path):
-    # farabi eval --model SMOKE_MODEL --quant none --suites toolcall,sandbox,reasoning --split dev
+    # farabi eval --model SMOKE_MODEL --precision bf16 --suites toolcall,sandbox,reasoning --split dev
     # on the tiny fixtures: exits 0, report has three suites, peak_vram_mib > 0, tokens_per_s > 0
 ```
 
@@ -453,7 +453,7 @@ Briefs:
 - Produces: the approved input to the Phase 3 plan.
 
 - [ ] **Step 1:** Convert the chosen function-calling and reasoning sets to the item formats from Tasks 6 and 8, with `dev` and `heldout` splits fixed by item-id hash. Confirm the counts meet the Global Constraints (1,000 / 500 held out).
-- [ ] **Step 2:** Download the recommended donor (check its size against the 30 GB rule first). Run `farabi eval --split dev` on it at 4-bit. This is baseline D-quant on dev; record it as card `baseline-d-quant`.
+- [ ] **Step 2:** Download the recommended donor (check its size against the 30 GB rule first). Run `farabi eval --split dev` on it at every precision that fits: `bf16`, `8bit`, `4bit`. Record one baseline card per precision (`baseline-d-bf16`, and so on). Which precision Farabi-0 uses is decided by experiment, not assumed.
 - [ ] **Step 3:** Measure the donor's peak VRAM and tokens per second at 8k context. If peak VRAM exceeds 7.5 GB, switch to the runner-up and repeat Step 2.
 - [ ] **Step 4:** Write `docs/slate.md`: the donor and why; the baseline numbers; the slated experiments in run order, cheapest falsification first, each with its card; the total GPU-hours against the monthly budget (60% Track 1, 40% Track 2); what was left out and why.
 - [ ] **Step 5:** Run `validate()` on every card. Expected: no errors.

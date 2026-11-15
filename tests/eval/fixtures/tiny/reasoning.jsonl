@@ -1,0 +1,3 @@
+{"id": "dev-sum", "question": "A box holds 17 red balls and 25 blue balls. How many balls are in the box? End your reply with the number.", "answer": "42", "split": "dev"}
+{"id": "dev-prime", "question": "Which of these numbers is prime? (A) 4 (B) 9 (C) 7 (D) 12. End your reply with the letter of the right option.", "answer": "C", "split": "dev"}
+{"id": "heldout-sum", "question": "What is 8 times 7? End your reply with the number.", "answer": "56", "split": "heldout"}
