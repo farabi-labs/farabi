@@ -1,0 +1,92 @@
+"""Hugging Face Generator. Precision is named on every load; there is no default."""
+
+import time
+from typing import Literal
+
+import torch
+from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
+
+from farabi.eval.types import DEFAULT_TAGS, GenResult, ModelLoadError, parse_tool_calls
+from farabi.gpu.queue import gpu_slot
+
+__all__ = ["SMOKE_MODEL", "HFGenerator", "ModelLoadError"]
+
+# Apache-2.0, 0.49B parameters, chat template renders tools= and asks for <tool_call> JSON.
+# SmolLM2-135M-Instruct was the first choice but its template ignores tools (docs/smoke-model.md).
+SMOKE_MODEL = "Qwen/Qwen2.5-0.5B-Instruct"
+
+Precision = Literal["bf16", "8bit", "4bit"]
+
+# Tag pairs seen in chat templates, checked in order; DEFAULT_TAGS when none appear.
+TAG_PAIRS = [("<tool_call>", "</tool_call>"), ("<|tool_call_start|>", "<|tool_call_end|>")]
+
+
+def _load_kwargs(precision: Precision) -> dict:
+    if precision == "bf16":
+        return {"dtype": torch.bfloat16}
+    if precision == "8bit":
+        return {"quantization_config": BitsAndBytesConfig(load_in_8bit=True)}
+    if precision == "4bit":
+        return {
+            "quantization_config": BitsAndBytesConfig(
+                load_in_4bit=True, bnb_4bit_quant_type="nf4", bnb_4bit_compute_dtype=torch.bfloat16
+            )
+        }
+    raise ValueError(f"precision must be one of bf16, 8bit, 4bit, not {precision!r}")
+
+
+def tool_tags(chat_template: str | None) -> tuple[str, str]:
+    for open_tag, close_tag in TAG_PAIRS:
+        if chat_template and open_tag in chat_template and close_tag in chat_template:
+            return open_tag, close_tag
+    return DEFAULT_TAGS
+
+
+class HFGenerator:
+    def __init__(self, model_id: str, precision: Precision) -> None:
+        kwargs = _load_kwargs(precision)
+        self.name = f"{model_id}@{precision}"
+        try:
+            with gpu_slot(f"load:{self.name}"):
+                self.tokenizer = AutoTokenizer.from_pretrained(model_id)
+                self.model = AutoModelForCausalLM.from_pretrained(model_id, device_map="cuda", **kwargs)
+        except torch.OutOfMemoryError as e:
+            raise ModelLoadError(f"{self.name}: CUDA out of memory: {e}") from e
+        except OSError as e:
+            raise ModelLoadError(f"{self.name}: weights not found: {e}") from e
+        except RuntimeError as e:
+            if "out of memory" not in str(e).lower():
+                raise
+            raise ModelLoadError(f"{self.name}: CUDA out of memory: {e}") from e
+        self.model.eval()
+        self.tags = tool_tags(self.tokenizer.chat_template)
+
+    def generate(
+        self, messages: list[dict], tools: list[dict] | None, max_new_tokens: int, seed: int
+    ) -> GenResult:
+        """Decodes with the model's own generation_config, seeded so a run can be repeated."""
+        with gpu_slot(f"generate:{self.name}"):
+            inputs = self.tokenizer.apply_chat_template(
+                messages, tools=tools, add_generation_prompt=True, return_tensors="pt", return_dict=True
+            ).to(self.model.device)
+            torch.manual_seed(seed)
+            start = time.perf_counter()
+            with torch.inference_mode():
+                out = self.model.generate(
+                    **inputs, max_new_tokens=max_new_tokens, pad_token_id=self.tokenizer.pad_token_id
+                )
+            torch.cuda.synchronize()
+            seconds = time.perf_counter() - start
+        new_ids = out[0, inputs["input_ids"].shape[1] :].tolist()
+        # Keep special tokens: some families' tool-call tags are special tokens.
+        text = self.tokenizer.decode(_strip_eos(new_ids, self.model.generation_config.eos_token_id))
+        calls, malformed = parse_tool_calls(text, *self.tags)
+        return GenResult(text, calls, malformed, len(new_ids), seconds)
+
+
+def _strip_eos(ids: list[int], eos: int | list[int] | None) -> list[int]:
+    stop = set(eos if isinstance(eos, list) else [] if eos is None else [eos])
+    end = len(ids)
+    while end and ids[end - 1] in stop:
+        end -= 1
+    return ids[:end]
