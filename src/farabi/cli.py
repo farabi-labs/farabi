@@ -23,6 +23,8 @@ def _add_eval(sub) -> None:
     p.add_argument("--precision", required=True, choices=["bf16", "8bit", "4bit"])
     p.add_argument("--decoding", default="greedy", choices=["greedy", "sample"],
                    help="greedy repeats exactly (default); sample uses the model's own settings, seeded")
+    p.add_argument("--thinking", action="store_true", help="let the model think before it answers (off by default)")
+    p.add_argument("--limit", type=int, help="score only the first N items of each suite (a fixed random sample)")
     p.add_argument("--suites", default="toolcall,sandbox,reasoning", help="comma-separated suites")
     p.add_argument("--split", default="dev", choices=["dev", "heldout"])
     p.add_argument("--final", action="store_true", help="required for the held-out split; the run is logged")
@@ -41,12 +43,14 @@ def _eval(args) -> int:
     suites = [s.strip() for s in args.suites.split(",") if s.strip()]
     try:
         report = run_eval(
-            lambda: HFGenerator(args.model, args.precision, args.decoding), suites, args.split, args.final, args.card, args.data_dir
+            lambda: HFGenerator(args.model, args.precision, args.decoding, args.thinking),
+            suites, args.split, args.final, args.card, args.data_dir, args.limit,
         )
     except HeldOutRefused as e:
         print(f"farabi eval: {e}", file=sys.stderr)
         return 2
-    label = f"{args.model}@{args.precision}" + ("+sample" if args.decoding == "sample" else "")
+    label = f"{args.model}@{args.precision}" + ("+sample" if args.decoding == "sample" else "") + (
+        "+think" if args.thinking else "")
     if args.out is not None:
         save_report(report, label, args.split, args.out)
     print(json.dumps({

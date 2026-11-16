@@ -6,7 +6,8 @@ from typing import Literal
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
 
-from farabi.eval.types import DEFAULT_TAGS, GenResult, ModelLoadError, parse_tool_calls
+from farabi.eval.formats import PARSERS, detect_format
+from farabi.eval.types import DEFAULT_TAGS, GenResult, ModelLoadError
 from farabi.gpu.queue import gpu_slot
 
 __all__ = ["SMOKE_MODEL", "HFGenerator", "ModelLoadError"]
@@ -46,12 +47,17 @@ def tool_tags(chat_template: str | None) -> tuple[str, str]:
 
 
 class HFGenerator:
-    def __init__(self, model_id: str, precision: Precision, decoding: Decoding = "greedy") -> None:
+    def __init__(
+        self, model_id: str, precision: Precision, decoding: Decoding = "greedy", thinking: bool = False
+    ) -> None:
         kwargs = _load_kwargs(precision)
         if decoding not in ("greedy", "sample"):
             raise ValueError(f"decoding must be greedy or sample, not {decoding!r}")
         self.decoding = decoding
-        self.name = f"{model_id}@{precision}" + ("+sample" if decoding == "sample" else "")
+        self.thinking = thinking
+        self.name = f"{model_id}@{precision}" + ("+sample" if decoding == "sample" else "") + (
+            "+think" if thinking else ""
+        )
         try:
             with gpu_slot(f"load:{self.name}"):
                 self.tokenizer = AutoTokenizer.from_pretrained(model_id)
@@ -66,6 +72,7 @@ class HFGenerator:
             raise ModelLoadError(f"{self.name}: CUDA out of memory: {e}") from e
         self.model.eval()
         self.tags = tool_tags(self.tokenizer.chat_template)
+        self.format = detect_format(self.tokenizer.chat_template)
 
     def generate(
         self, messages: list[dict], tools: list[dict] | None, max_new_tokens: int, seed: int
@@ -73,7 +80,8 @@ class HFGenerator:
         """Greedy by default; with decoding="sample", the model's own generation_config, seeded."""
         with gpu_slot(f"generate:{self.name}"):
             inputs = self.tokenizer.apply_chat_template(
-                messages, tools=tools, add_generation_prompt=True, return_tensors="pt", return_dict=True
+                messages, tools=tools, add_generation_prompt=True, return_tensors="pt", return_dict=True,
+                enable_thinking=self.thinking,  # templates without a thinking switch ignore it
             ).to(self.model.device)
             torch.manual_seed(seed)
             start = time.perf_counter()
@@ -89,8 +97,8 @@ class HFGenerator:
             seconds = time.perf_counter() - start
         new_ids = out[0, inputs["input_ids"].shape[1] :].tolist()
         # Keep special tokens: some families' tool-call tags are special tokens.
-        text = self.tokenizer.decode(_strip_eos(new_ids, self.model.generation_config.eos_token_id))
-        calls, malformed = parse_tool_calls(text, *self.tags)
+        text = _answer(self.tokenizer.decode(_strip_eos(new_ids, self.model.generation_config.eos_token_id)))
+        calls, malformed = PARSERS[self.format](text, tools)
         return GenResult(text, calls, malformed, len(new_ids), seconds)
 
 
@@ -100,3 +108,10 @@ def _strip_eos(ids: list[int], eos: int | list[int] | None) -> list[int]:
     while end and ids[end - 1] in stop:
         end -= 1
     return ids[:end]
+
+
+def _answer(text: str) -> str:
+    """The reply without its thinking block. Thinking that never closed left no reply at all."""
+    if "</think>" in text:
+        return text.rsplit("</think>", 1)[1].strip()
+    return "" if "<think>" in text else text

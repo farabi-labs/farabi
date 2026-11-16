@@ -87,6 +87,7 @@ def run_eval(
     final: bool,
     card_path: Path | None,
     data_dir: Path,
+    limit: int | None = None,
 ) -> EvalReport:
     """Score one model on the suites. A held-out split needs final=True and is logged.
 
@@ -100,7 +101,8 @@ def run_eval(
         raise ValueError(f"unknown split {split!r}; expected one of {SPLITS}")
     if split == "heldout" and not final:
         raise HeldOutRefused("the held-out split is only for final runs; pass final=True (--final)")
-    data = {s: _load_suite(s, split, Path(data_dir)) for s in suites}
+    # Data files are stored in a fixed shuffled order, so the first `limit` items are a fair sample.
+    data = {s: _load_suite(s, split, Path(data_dir))[:limit] for s in suites}
     card_id = load_card(card_path).id if card_path is not None else None
 
     scores: dict[str, list[float]] = {}
