@@ -591,3 +591,19 @@ The keystone assumption is that the chosen donor has the mid-layer redundancy th
 7. **Which layer indices to loop.** Every layer index here assumes a Qwen3-4B-like 36-layer donor. Once the donor is chosen, P1's search range should be recomputed from depth fractions. Only the Qwen3-4B layer count was verified this session; the chosen donor's layer count is **unverified**.
 8. **Throughput.** All GPU-hour estimates rest on **unverified** throughput guesses: about 2,000 tokens/s prefill, 15 tokens/s decode and 1,500 tokens/s QLoRA for a 4B model at 4-bit. Please rescale after Task 11 Step 3. If `farabi eval` does not batch generation, the eval share of every estimate is the dominant cost and is worth fixing first.
 9. **QLoRA fit for P4.** Whether QLoRA on the donor with a looped window fits in 8 GB under gradient checkpointing is **unverified**.
+
+---
+
+## Source check (independent)
+
+Checked 2026-11-15 by a separate checker who did not write this report. This is a sample: 5 of the 28 sources were checked, chosen because the top pick (P1), the bottom line, and the table numbers behind P1, P2, P4 and P8 rest on them most. The other 23 sources were not checked. Each paper's arXiv HTML page was fetched and the quoted text was searched for in the stripped page text.
+
+| Source | What it backs | Verdict | Note |
+|---|---|---|---|
+| S3. Training-Free Looped Transformers (arXiv 2605.23872v1) | P1 effect size, window depth, cache strategy; P2, P3, P6 | quote_found | Found: the "naive block reapplication" sentence, "+2.64 pp on MMLU-Pro", "0.43–0.71, mode ≈ 0.50", the cache=first/last sentence, the Table 20 row "MBPP 3-shot pass@1 [ 3 ] +0.20 +0.80 -23.40", the Table 15 row "first_n , N = 64 203 +4.6% full 236 +21.6%", "Qwen3-4B (36)", and the sub-1.7B redundancy sentence. The Table 15 row on the page includes "N = 64", which the report's copy leaves out. |
+| S10. There Is No Free Loop (arXiv 2610.42030v1) | Bottom line, P1 D-time kill, P2, P4, P5 | quote_found | Found: the 0.8B / 4B / 9B sentences, the "first seven layers" sentence, both "only useful" sentences, the self-consistency sentence, "What the loop added...", the BFCL sentence, both GSM8K sentences the report flags as conflicting, and the Table 6 values 3.250 / 3.289 / 3.308. Table 11 has rows for both Qwen3-1.7B and Qwen3-8B, which supports P1's "Qwen3-1.7B and 8B" kill criterion. |
+| S12. Looped LMs Improve Compositional Tool Calling (arXiv 2608.18171v1) | P8 (86.4 vs 90.9), P4, P3 | quote_found | All four Table 1 rows quoted in the report match the page digit for digit (Ouro-2.6B, Qwen3-4B, Llama-3.2-1B, OLMo-2-1B). The page says Tables 1, 2 and 3 are BFCL, NESTful and API-Bank, so Table 1 is BFCL. The abstract and adaptive-stopping sentences were also found. |
+| S4. Inner loop inference (arXiv 2602.14759v2) | P1 window depth (40 to 60%), "Tried and failed" | quote_found | All three quoted sentences were found. The naive-looping sentence is about Gemma2-2B on WinoGrande with loop count 3, as the report says. |
+| S11. Ouro paper (arXiv 2510.25741v3) | P8 memory and extrapolation, P1 cache preference, "Tried and failed" | quote_found | Found: the extrapolation sentence, the Table 10 rows for step 4 and step 8 (Ouro 1.4B base), the KV-reuse sentences (>10 points, 18.73 vs 78.92, within 0.3 points and 4×), and the 8-step loss-spike sentence. |
+
+Result: 5 of 5 sampled sources quote_found. No claims in the body needed an "unverified" mark from this check.

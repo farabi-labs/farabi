@@ -481,3 +481,19 @@ A second, smaller weakness: until the evals scout's real datasets are converted,
 4. **Timing of the WSL memory raise.** D1's pin-ceiling probe should be run both before and after it. D4 and D6 depend on it.
 5. **Queue semantics for CPU-heavy jobs.** Should D4 hold the GPU lock? Its expert compute runs on the CPU and saturates the 24 threads, so a concurrent CPU-side job, such as a scout's or builder's tests, would distort its numbers.
 6. **Overlap with Axis B.** Token-dependent layer skipping [S17] and layer removal [S18] also count as partial loading, but they belong naturally to Axis B (early exit and adaptive depth). I left them to that scout. If the slate wants one, a "which layers each token needs" census can be added to D2's hooks at almost no extra cost: record the residual-stream change per layer.
+
+---
+
+## Source check (independent)
+
+Checked 2026-11-15 by a separate source checker who did not write this report. This is a sample: five of the 43 sources, chosen because the bottom line, the top pick (D2) and D1's paging arithmetic depend on them most, with table-derived numbers preferred. The other 38 sources were not checked. Pages were read through a web-fetch tool; the S2 Table 2 values were also confirmed by a second route (raw page text search).
+
+| Source | Claim it supports | Verdict | Note |
+|---|---|---|---|
+| S2, Universal Properties of Activation Sparsity, Table 2 (https://arxiv.org/html/2509.00454) | Bottom line and D2 evidence table: Qwen2.5-3B 59.80 / 47.47, Llama3.2-3B 58.07 / 36.62, Gemma3-4B 62.82 / 47.78 | quote_found | All five columns of the three instruction-tuned rows match (also confirmed in raw page text). The three quoted sentences are present. |
+| S9, LLM in a Flash (https://arxiv.org/html/2312.11514) | Bottom line (OPT 6.7B 97% FFN sparsity); D1 32 KiB read threshold; Tried-and-failed 6 | quote_found | All quotes present. The 32 KiB sentence continues "across multiple threads", which the report leaves out. The low-rank predictor wording is near-verbatim ("A small low-rank predictor finds out which intermediate neurons are going to be activated"). |
+| S16, GLASS (https://arxiv.org/abs/2508.14302) | D2(c), D3 selection rule and kill criterion: prompt-only signal unreliable for short prompts and long decoding | quote_found | Both quotes are in the abstract. |
+| S23, llama.cpp PR 26563 (https://github.com/ggml-org/llama.cpp/pull/26563) | Bottom line and D4: 36 vs 17 tok/s at Q5_K_P on 8 GB VRAM, hot-expert cache, PR closed | quote_found | The PR table gives 35.93 vs 17.34 tok/s (2.07x), and the prose says "36 vs 17 tok/s". The PR is closed, and the author opened follow-up PRs (#26824, #30059). No RAM configuration is stated, as the report says. |
+| S34, NVIDIA forum, pinned throughput Ubuntu vs Windows (https://forums.developer.nvidia.com/t/pinned-memory-throughput-significantly-lower-on-ubuntu-than-on-windows/352580) | D1 bandwidth range: RTX 4080 6.8 to 7.5 GiB/s on Ubuntu at gen 3 x16, about 23 GiB/s on Windows at gen 4 x16 | quote_found | Matches, and no cause is confirmed in the thread. Small unit point: the source gives GiB/s, and D1's table rounds to GB/s (23 GiB/s is about 24.7 GB/s). That does not change any conclusion. |
+
+Result: 5 of 5 quote_found. No claims in the body were marked unverified as a result of this check.

@@ -562,3 +562,23 @@ mis-scores about half its items.
 7. **Thinking mode.** The reasoning and tool-calling cards must fix the donor's thinking
    on or off and `max_new_tokens`. The eval-hour estimates above assume short outputs, and
    a thinking donor could multiply them by ten.
+
+## Source check (independent)
+
+Checked 2026-11-15 by a separate checker who did not write this report. This is a sample:
+five of the 34 sources, chosen because the top picks (BFCL v3, GSM8K-Platinum, Toucan SFT)
+rest on them. The other 29 sources were not checked.
+
+| Source | What was checked | Verdict |
+|---|---|---|
+| S3 (BFCL dataset card) | Licence field `apache-2.0`; "All the models, and data used to train the models are released under Apache 2.0."; "Simple (400 AST/100 Exec)"; "multiple (1037)"; "Our second release uses real world data" | quote_found |
+| S4 (BFCL v3 data files) | Recounted `^{"id"` lines in each `BFCL_v3_*.json` file: 400, 200, 200, 200, 258, 1,053, 16, 24 (= 2,351), and 240 + 882 (= 1,122), all as the report says. The `simple_0` answer line matches exactly. | quote_found |
+| S8 (Toucan-1.5M card) | "This dataset is released under Apache 2.0."; the three trajectory generators; "Swift format"; "Hermes format"; the "stability issues" sentence. The config `num_examples` values add up to 1,646,546, and the SFT config has 119,287 rows. | quote_found |
+| S9 (Toucan paper, arXiv HTML) | "five open-source LLMs (Mistral-Small, DevStral-Small, GPT-OSS, Kimi-K2, and Qwen3-32B)"; "Kimi-K2 model as the annotator"; "GPT-OSS-120B as a judge"; "including BFCL V3". The words "contamination" and "decontamination" do not appear in the HTML, which fits overlap flag 1. | quote_found |
+| S19 (GSM8K-Platinum card) | Licence `mit`; the CC BY-SA 4.0 annotations sentence; "We revise the labels of mislabeled examples"; "poorly written"; `num_examples: 1209`. The cleaning table reads 1319, 219 flagged, 110 rejected, 10 re-labelled, 1209. The answer ends in "#### 3". | quote_found |
+
+One note on S4, which does not change its verdict. The report's "about 217 of 400 `simple`
+items" figure was not reproduced. Counting the items that have an argument with two or more
+acceptable string values gives 197. Counting any argument with two or more acceptable
+values of any type gives 263. The conclusion that roughly half the items allow alternatives
+holds either way.

@@ -293,3 +293,19 @@ Per step (agent turn), the candidate is mean confidence over the tool-call span,
 5. **Does the precision curve for calibration (C2 at BF16, 8-bit and 4-bit) fit the 60/40 split?** It is a Track 2 measurement that informs a Track 1 decision.
 6. **Will a builder check U1 and U2 before slating C1 and C8?** U1 is whether XGrammar or Outlines integrates with transformers 5.23; U2 is the DoLa Hub repository on 5.x. Both are install-and-import checks, which this scout was not allowed to do.
 7. **Does D-time's sampling budget use C4's AST-vote?** If it does, C4 should be built once and shared, so Farabi-0 and D-time vote the same way.
+
+---
+
+## Source check (independent)
+
+Checked 2026-11-15 by a separate source checker who did not write this report. This is a sample: five of the 35 sources, chosen because the top pick (C1) and the recommended C2-before-C3 sequence depend on them most, with table-derived numbers preferred. The other 30 sources were not checked. Pages were read through a web-fetch tool; the two Table 6 values marked below were also confirmed by a second route (raw page text search).
+
+| Source | Claim it supports | Verdict | Note |
+|---|---|---|---|
+| S9, XGrammar-2 Table 6 (https://arxiv.org/html/2601.04426v4) | C1 evidence and top pick: Llama-3.2-3B correct call 33.12% → 77.75%, correct schema 40.70% → 100% | quote_found | Table values match (also confirmed in raw page text); both quoted sentences present. Llama-3.2-1B 6.07% → 32.84% also matches. |
+| S11, The Constraint Tax (https://arxiv.org/abs/2605.26128) | C1 risk and Tried-and-failed: Qwen2.5-1.5B 91.5% → 48.0%; "The error is semantic, not structural"; schema applied late | quote_found | All numbers in the abstract, including 61.5% → 100.0%, 19.7% → 11.0% and 49.5% → 88.9%. "Apply late" matches "reason free, constrain late". The abstract also mentions "the 3B boundary still pays a direct-schema tax", which bears on U4. |
+| S10, Scale-Dependent Semantic Gap (https://arxiv.org/abs/2609.23742) | C1: "eliminates all structural failures across all models"; multi-step function calling "remain CD-resistant"; 0.6B to 4B | quote_found | Near-verbatim. "Multi-step function calling" is given as an example of instruction-semantic failures. |
+| S15, Think-at-Hard (https://arxiv.org/html/2511.08577v2) | C2 and section 5: Table 15 entropy 26.9 vs cross-entropy 29.7 vs top-1 mismatch 35.9; hidden-state decider; "excessive iterations" | quote_found | Table 15 averages and all four quoted sentences match. |
+| S18, EGLR full text (https://arxiv.org/html/2606.16620v1) | C3 and Tried-and-failed: Table 1 Qwen2.5-3B MATH-500 greedy 64.6 vs best-L 65.0; failed stopping rule; gain from EGLR-SC | quote_found | All five quoted sentences present; Table 1 values match. |
+
+Result: 5 of 5 quote_found. No claims in the body were marked unverified as a result of this check.
