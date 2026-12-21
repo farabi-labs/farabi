@@ -374,3 +374,60 @@ def test_logits_to_keep_matches_last_token_logits() -> None:
 
     assert last_out["logits"].shape == (2, 1, 64)
     assert torch.allclose(last_out["logits"], full_out["logits"][:, -1:, :], atol=1e-5, rtol=1e-5)
+
+
+def test_build_model_strips_estimator_hints_and_runs_forward() -> None:
+    registry = _fresh_registry()
+    profile = load_profile(PROFILE_8GB)
+    spec = _make_tiny_spec(precision="fp32", placement="cpu", tied=True)
+    spec.encoder.config["param_count"] = 4096
+    spec.nodes["attn_0"].config["param_count"] = 16384
+    spec.nodes["attn_0"].config["state_bytes_per_token"] = 256
+    spec.nodes["attn_0"].config["transient_bytes_per_token"] = 128
+    spec.nodes["mlp_0"].config["estimated_bytes"] = {"weights": 65536, "state": 0, "transient": 0}
+    spec.readouts["lm_head"].config["param_count"] = 64
+
+    model = build_model(spec, mode="eval", registry=registry, profile=profile)
+    tokens = torch.randint(0, 64, (2, 6))
+    with torch.no_grad():
+        out, state = model(tokens, state=None, ctx=ExecContext("eval", seq_len=6))
+    assert state is None
+    assert out["logits"].shape == (2, 6, 64)
+
+
+def test_validate_graph_rejects_mixed_precision_or_placement() -> None:
+    registry = _fresh_registry()
+    profile = load_profile(PROFILE_8GB)
+
+    # Mixed precision (bf16 vs fp32).
+    mixed_prec = _make_tiny_spec(precision="fp32", placement="cpu", tied=False)
+    mixed_prec.nodes["attn_0"].precision = "bf16"
+    errors_prec = validate_graph(mixed_prec, profile, mode="eval", registry=registry)
+    assert any("mixed" in e.lower() and "phase 1" in e.lower() for e in errors_prec)
+    with pytest.raises(ValueError, match="mixed"):
+        build_model(mixed_prec, mode="eval", registry=registry, profile=profile)
+
+    # Mixed placement (cuda:0 vs cpu).
+    mixed_place = _make_tiny_spec(precision="bf16", placement="cuda:0", tied=False)
+    mixed_place.nodes["mlp_0"].placement = "cpu"
+    errors_place = validate_graph(mixed_place, profile, mode="eval", registry=registry)
+    assert any("mixed" in e.lower() and "phase 1" in e.lower() for e in errors_place)
+    with pytest.raises(ValueError, match="mixed"):
+        build_model(mixed_place, mode="eval", registry=registry, profile=profile)
+
+
+def test_depth_schedule_config_null_and_invalid_type() -> None:
+    registry = _fresh_registry()
+    profile = load_profile(PROFILE_8GB)
+
+    spec_null = _make_tiny_spec(precision="fp32", placement="cpu", tied=True)
+    spec_null.depth_schedule["config"] = None
+    assert validate_graph(spec_null, profile, mode="eval", registry=registry) == []
+    model = build_model(spec_null, mode="eval", registry=registry, profile=profile)
+    out, _ = model(torch.randint(0, 64, (1, 4)))
+    assert out["logits"].shape == (1, 4, 64)
+
+    spec_bad = _make_tiny_spec(precision="fp32", placement="cpu", tied=True)
+    spec_bad.depth_schedule["config"] = "not-a-mapping"
+    errors = validate_graph(spec_bad, profile, mode="eval", registry=registry)
+    assert any("depth_schedule.config" in e for e in errors)

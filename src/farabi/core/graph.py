@@ -286,6 +286,12 @@ def _validate_graph_static(
             except KeyError as exc:
                 errors.append(f"depth_schedule: {exc.args[0]}")
 
+        sched_config = schedule.get("config")
+        if sched_config is not None and not isinstance(sched_config, Mapping):
+            errors.append(
+                f"depth_schedule.config must be a mapping or null, got {type(sched_config).__name__}"
+            )
+
         steps = schedule.get("steps")
         if isinstance(steps, (str, bytes)) or not isinstance(steps, Sequence):
             errors.append("depth_schedule.steps must be a sequence of node IDs")
@@ -295,6 +301,25 @@ def _validate_graph_static(
                     errors.append(
                         f"depth_schedule.steps[{idx}] references unknown node {step_ref!r}"
                     )
+
+    # Phase 1 ruling: reject mixed (precision, placement) across nodes because
+    # cross-node boundary dtype/device transfers are not yet implemented.
+    valid_tuples: dict[str, tuple[str, str]] = {}
+    for label, node in labeled_nodes:
+        if (
+            isinstance(node.precision, str)
+            and node.precision.strip()
+            and isinstance(node.placement, str)
+            and node.placement.strip()
+        ):
+            valid_tuples[label] = (node.precision.strip(), node.placement.strip())
+    unique_tuples = sorted(set(valid_tuples.values()))
+    if len(unique_tuples) > 1:
+        detail = ", ".join(f"{label}={pair}" for label, pair in valid_tuples.items())
+        errors.append(
+            f"mixed (precision, placement) across nodes is not supported in Phase 1 "
+            f"(cross-node boundary transfers are not yet implemented): {unique_tuples} ({detail})"
+        )
 
     for readout_id, readout_spec in spec.readouts.items():
         if "tied_from" not in readout_spec.config:
@@ -372,6 +397,11 @@ def validate_graph(
             )
 
     return errors
+
+
+def _strip_estimator_hints(config: Mapping[str, Any]) -> dict[str, Any]:
+    """Return a shallow copy of plugin kwargs without memory-estimator hint keys."""
+    return {k: v for k, v in config.items() if k not in _ESTIMATOR_HINT_KEYS}
 
 
 def _module_distinct_params(module: nn.Module) -> int:
@@ -548,29 +578,29 @@ def build_model(
         raise ValueError("Invalid GraphSpec:\n- " + "\n- ".join(errors))
 
     _, enc_factory = registry.get(spec.encoder.kind, spec.encoder.plugin)
-    encoder = _move_node(enc_factory(**spec.encoder.config), spec.encoder)
+    encoder = _move_node(enc_factory(**_strip_estimator_hints(spec.encoder.config)), spec.encoder)
 
     nodes = nn.ModuleDict()
     for node_id, node_spec in spec.nodes.items():
         _, factory = registry.get(node_spec.kind, node_spec.plugin)
-        nodes[node_id] = _move_node(factory(**node_spec.config), node_spec)
+        nodes[node_id] = _move_node(factory(**_strip_estimator_hints(node_spec.config)), node_spec)
 
     memory: nn.Module | None = None
     if spec.memory is not None:
         _, mem_factory = registry.get(spec.memory.kind, spec.memory.plugin)
-        memory = _move_node(mem_factory(**spec.memory.config), spec.memory)
+        memory = _move_node(mem_factory(**_strip_estimator_hints(spec.memory.config)), spec.memory)
 
     sched_kind = spec.depth_schedule.get("kind", "depth")
     sched_plugin = spec.depth_schedule["plugin"]
     _, sched_factory = registry.get(sched_kind, sched_plugin)
-    sched_kwargs = dict(spec.depth_schedule.get("config", {}))
+    sched_kwargs = dict(spec.depth_schedule.get("config") or {})
     sched_kwargs["steps"] = list(spec.depth_schedule["steps"])
     depth_schedule = sched_factory(**sched_kwargs)
 
     readouts = nn.ModuleDict()
     for readout_id, readout_spec in spec.readouts.items():
         _, ro_factory = registry.get(readout_spec.kind, readout_spec.plugin)
-        ro_kwargs = dict(readout_spec.config)
+        ro_kwargs = _strip_estimator_hints(readout_spec.config)
         tied_from = ro_kwargs.pop("tied_from", None)
         if tied_from is not None:
             ro_kwargs["tied_weight"] = _resolve_tied_parameter(
