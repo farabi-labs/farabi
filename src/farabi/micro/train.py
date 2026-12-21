@@ -65,7 +65,9 @@ def train_micro(cfg: MicroConfig, card_path: Path | None) -> MicroResult:
         if empty:  # refuse before spending GPU time, not after
             raise CardNotPreRegistered(f"{card.id}: empty {', '.join(empty)}; fill them before running")
     if cfg.block == "baseline" and cfg.loops == 1:
-        precision = "bf16" if cfg.device == "cuda" else "fp32"
+        # Match MicroLM's fp32 training contract on both CPU and CUDA to avoid pure-bf16
+        # AdamW weight-update underflow without fp32 master weights.
+        precision = "fp32"
         placement = "cuda:0" if cfg.device == "cuda" else "cpu"
         spec = build_baseline_graph_spec(
             vocab=VOCAB,

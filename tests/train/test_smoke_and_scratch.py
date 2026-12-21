@@ -242,3 +242,104 @@ def test_train_graph_scratch_rejects_invalid_graph_before_training(tmp_path):
     )
     with pytest.raises(ValueError, match="fp8"):
         train_graph_scratch(spec, cfg, profile=profile, events_path=events_path)
+
+
+def test_train_graph_scratch_guards_log_every_and_mode(tmp_path):
+    data_path = _synthetic_bytes(tmp_path)
+    spec = _make_cpu_spec()
+    profile = load_profile(PROFILE_8GB)
+    with pytest.raises(ValueError, match="log_every"):
+        train_graph_scratch(
+            spec,
+            ScratchConfig(
+                seq_len=16,
+                batch_size=4,
+                max_steps=1,
+                max_minutes=1.0,
+                seed=0,
+                data_path=data_path,
+                device="cpu",
+                log_every=0,
+            ),
+            profile=profile,
+        )
+    with pytest.raises(ValueError, match="log_every"):
+        train_graph_scratch(
+            spec,
+            ScratchConfig(
+                seq_len=16,
+                batch_size=4,
+                max_steps=1,
+                max_minutes=1.0,
+                seed=0,
+                data_path=data_path,
+                device="cpu",
+                log_every=-1,
+            ),
+            profile=profile,
+        )
+    with pytest.raises(ValueError, match="mode"):
+        train_graph_scratch(
+            spec,
+            ScratchConfig(
+                seq_len=16,
+                batch_size=4,
+                max_steps=1,
+                max_minutes=1.0,
+                seed=0,
+                data_path=data_path,
+                device="cpu",
+                mode="eval",
+            ),
+            profile=profile,
+        )
+
+
+def test_micro_bridge_uses_fp32_on_cuda(tmp_path, monkeypatch):
+    from contextlib import nullcontext
+
+    import farabi.micro.train as micro_train
+
+    captured: dict[str, object] = {}
+
+    def fake_scratch(spec, cfg, *, profile, card_path=None, events_path=None):
+        captured["spec"] = spec
+        captured["cfg"] = cfg
+        return ScratchResult(
+            val_loss=1.0,
+            distinct_params=10,
+            active_params=10,
+            steps=1,
+            wall_seconds=0.1,
+            monotonic_seconds=0.1,
+            peak_vram_mib=0.0,
+            idle_context_mib=0.0,
+            total_estimated_mib=0.0,
+            preflight={"ok": True},
+        )
+
+    monkeypatch.setattr(micro_train, "gpu_slot", lambda *a, **kw: nullcontext())
+    monkeypatch.setattr(micro_train, "train_graph_scratch", fake_scratch)
+
+    data_path = _synthetic_bytes(tmp_path)
+    cfg = micro_train.MicroConfig(
+        block="baseline",
+        d_model=32,
+        n_layers=1,
+        n_heads=4,
+        loops=1,
+        seq_len=16,
+        batch_size=4,
+        max_steps=1,
+        max_minutes=1.0,
+        seed=0,
+        data_path=data_path,
+        device="cuda",
+    )
+    micro_train.train_micro(cfg, None)
+
+    spec = captured["spec"]
+    assert isinstance(spec, GraphSpec)
+    all_nodes = [spec.encoder, *spec.nodes.values(), *spec.readouts.values()]
+    assert all(node.precision == "fp32" for node in all_nodes)
+    assert all(node.placement == "cuda:0" for node in all_nodes)

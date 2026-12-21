@@ -215,6 +215,10 @@ def train_graph_scratch(
 ) -> ScratchResult:
     """Validate, smoke-check, and train a GraphSpec model from scratch on raw bytes."""
     register_builtin_plugins()
+    if isinstance(cfg.log_every, bool) or not isinstance(cfg.log_every, int) or cfg.log_every <= 0:
+        raise ValueError(f"log_every must be a positive int, got {cfg.log_every!r}")
+    if cfg.mode != "train":
+        raise ValueError(f"train_graph_scratch requires mode='train', got {cfg.mode!r}")
     device = torch.device(cfg.device)
     if device.type == "cuda" and cfg.max_minutes > MAX_GPU_MINUTES:
         raise ValueError(f"max_minutes {cfg.max_minutes} exceeds 6 h; needs owner approval")
