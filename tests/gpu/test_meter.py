@@ -1,7 +1,7 @@
 import pytest
 import torch
 
-from farabi.gpu.meter import VramMeter, tokens_per_second
+from farabi.gpu.meter import VramMeter, measure_idle_context_mib, tokens_per_second
 
 
 def test_tokens_per_second():
@@ -10,6 +10,14 @@ def test_tokens_per_second():
 
 def test_tokens_per_second_zero_time_is_zero():
     assert tokens_per_second(100, 0.0) == 0.0
+
+
+def test_vram_meter_exposes_total_estimated_mib():
+    with VramMeter() as m:
+        pass
+    assert m.idle_context_mib >= 0.0
+    assert m.total_estimated_mib == m.peak_mib + m.idle_context_mib
+    assert isinstance(measure_idle_context_mib(), float)
 
 
 @pytest.mark.gpu

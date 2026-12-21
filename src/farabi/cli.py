@@ -24,6 +24,10 @@ def _add_eval(sub) -> None:
     p.add_argument("--decoding", default="greedy", choices=["greedy", "sample"],
                    help="greedy repeats exactly (default); sample uses the model's own settings, seeded")
     p.add_argument("--thinking", action="store_true", help="let the model think before it answers (off by default)")
+    p.add_argument("--parser-mode", default="strict-v1", choices=["strict-v1", "xml-pylit-v1"],
+                   help="tool-call parser mode stamped into provenance (default: strict-v1)")
+    p.add_argument("--norm-mode", default="bfcl-loose", choices=["bfcl-loose", "strict"],
+                   help="tool-call argument normalization mode (default: bfcl-loose)")
     p.add_argument("--limit", type=int, help="score only the first N items of each suite (a fixed random sample)")
     p.add_argument("--suites", default="toolcall,sandbox,reasoning", help="comma-separated suites")
     p.add_argument("--split", default="dev", choices=["dev", "heldout"])
@@ -43,8 +47,17 @@ def _eval(args) -> int:
     suites = [s.strip() for s in args.suites.split(",") if s.strip()]
     try:
         report = run_eval(
-            lambda: HFGenerator(args.model, args.precision, args.decoding, args.thinking),
-            suites, args.split, args.final, args.card, args.data_dir, args.limit,
+            lambda: HFGenerator(
+                args.model, args.precision, args.decoding, args.thinking, parser_mode=args.parser_mode
+            ),
+            suites,
+            args.split,
+            args.final,
+            args.card,
+            args.data_dir,
+            args.limit,
+            parser_mode=args.parser_mode,
+            norm_mode=args.norm_mode,
         )
     except HeldOutRefused as e:
         print(f"farabi eval: {e}", file=sys.stderr)

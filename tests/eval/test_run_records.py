@@ -66,3 +66,52 @@ def test_crash_after_load_leaves_a_failed_result_and_still_raises(tmp_path, monk
         run_eval(lambda: FakeGenerator([]), ["reasoning"], "dev", False, card, TINY)
     result = load_card(card).result
     assert result.status == "failed" and "IndexError" in result.notes
+
+
+def test_save_report_writes_provenance_submetrics_and_transcripts(tmp_path, monkeypatch):
+    monkeypatch.setattr(run_mod, "LOCK_PATH", tmp_path / "gpu.lock")
+    script = ['<tool_call>{"name":"add","arguments":{"a":1,"b":2}}</tool_call>', "Hello!", "So 42", "Answer (C)."]
+    report = run_eval(lambda: FakeGenerator(script), ["toolcall", "reasoning"], "dev", False, None, TINY)
+    out = tmp_path / "r.json"
+    save_report(report, "fake@bf16", "dev", out)
+
+    data = json.loads(out.read_text())
+    prov = data["provenance"]
+    for key in (
+        "git_sha",
+        "git_dirty",
+        "parser_version",
+        "extractor_version",
+        "kernel_backends",
+        "wall_seconds",
+        "monotonic_seconds",
+        "run_kind",
+    ):
+        assert key in prov
+    assert prov["run_kind"] == "full"
+    assert prov["parser_version"] == "strict-v1"
+    assert data["sub_metrics"]["toolcall_overall"] == 1.0
+    assert data["sub_metrics"]["toolcall_exec"] == 1.0
+    assert data["sub_metrics"]["toolcall_abstention"] == 1.0
+
+    tpath = tmp_path / "r.transcripts.jsonl"
+    assert tpath.exists()
+    rows = [json.loads(line) for line in tpath.read_text().splitlines()]
+    assert len(rows) == 4
+    expected_keys = {"suite", "id", "raw_text", "malformed", "n_tokens", "seconds", "score"}
+    for row in rows:
+        assert set(row.keys()) == expected_keys
+
+
+def test_limit_marks_run_kind_screen(tmp_path, monkeypatch):
+    monkeypatch.setattr(run_mod, "LOCK_PATH", tmp_path / "gpu.lock")
+    report = run_eval(
+        lambda: FakeGenerator(['<tool_call>{"name":"add","arguments":{"a":1,"b":2}}</tool_call>']),
+        ["toolcall"],
+        "dev",
+        False,
+        None,
+        TINY,
+        limit=1,
+    )
+    assert report.provenance["run_kind"] == "screen"

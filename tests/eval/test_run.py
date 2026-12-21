@@ -118,6 +118,30 @@ def test_cli_eval_requires_precision():
         cli.main(["eval", "--model", "x", "--data-dir", str(TINY)])
 
 
+def test_cli_eval_accepts_parser_and_norm_modes():
+    parser = cli.build_parser()
+    defaults = parser.parse_args(["eval", "--model", "x", "--precision", "bf16"])
+    assert defaults.parser_mode == "strict-v1"
+    assert defaults.norm_mode == "bfcl-loose"
+    custom = parser.parse_args([
+        "eval", "--model", "x", "--precision", "bf16",
+        "--parser-mode", "xml-pylit-v1", "--norm-mode", "strict",
+    ])
+    assert custom.parser_mode == "xml-pylit-v1"
+    assert custom.norm_mode == "strict"
+    with pytest.raises(SystemExit):
+        parser.parse_args(["eval", "--model", "x", "--precision", "bf16", "--parser-mode", "bad"])
+    with pytest.raises(SystemExit):
+        parser.parse_args(["eval", "--model", "x", "--precision", "bf16", "--norm-mode", "bad"])
+
+
+def test_hf_generator_rejects_unknown_parser_mode():
+    from farabi.models.hf import HFGenerator
+
+    with pytest.raises(ValueError, match="parser_mode"):
+        HFGenerator("unused-model", "bf16", parser_mode="bogus")
+
+
 def test_cli_leaderboard_writes_file(tmp_path):
     _card(tmp_path)
     assert cli.main(["leaderboard"]) == 0
