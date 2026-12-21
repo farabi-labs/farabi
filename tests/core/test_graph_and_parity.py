@@ -522,7 +522,25 @@ def test_unhinted_large_cuda_graph_fails_vram_budget() -> None:
     assert any("vram" in e.lower() or "budget" in e.lower() for e in errors)
 
 
-def test_unknown_cuda_plugin_without_hints_fails_loudly() -> None:
+@pytest.mark.parametrize("override", [None, {}, {"state": 128}, {"transient": 128}])
+def test_partial_estimator_override_preserves_inferred_weights(override) -> None:
+    from farabi.core.graph import validate_graph_with_estimate
+
+    registry = _fresh_registry()
+    profile = load_profile(PROFILE_8GB)
+    spec = _make_tiny_spec(precision="bf16", placement="cuda:0", tied=True)
+    errors, baseline = validate_graph_with_estimate(spec, profile, registry=registry)
+    assert errors == []
+    assert baseline is not None
+    spec.nodes["attn_0"].config["estimated_bytes"] = override
+    errors, estimate = validate_graph_with_estimate(spec, profile, registry=registry)
+    assert errors == []
+    assert estimate is not None
+    assert estimate.weights_mib == baseline.weights_mib
+
+
+@pytest.mark.parametrize("override", ["absent", None, {}, {"state": 128}, {"transient": 128}])
+def test_unknown_cuda_plugin_without_hints_fails_loudly(override) -> None:
     from farabi.core.graph import validate_graph_with_estimate
 
     class _CustomMixer(torch.nn.Module):
@@ -553,6 +571,9 @@ def test_unknown_cuda_plugin_without_hints_fails_loudly() -> None:
         placement="cuda:0",
     )
     profile = load_profile(PROFILE_8GB)
+
+    if override != "absent":
+        spec.nodes["attn_0"].config["estimated_bytes"] = override
 
     errors, estimate = validate_graph_with_estimate(spec, profile, mode="eval", registry=registry)
     assert estimate is None

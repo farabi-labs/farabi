@@ -452,7 +452,12 @@ def _build_estimator_nodes(
                 entry[hint_key] = node.config[hint_key]
 
         override = node.config.get("estimated_bytes")
-        has_weight_hint = "param_count" in node.config or "estimated_bytes" in node.config
+        # A partial component override must not hide unprovided weight costs.
+        has_weight_hint = "param_count" in node.config or (
+            "weights" in override
+            if isinstance(override, Mapping)
+            else override is not None
+        )
         has_state_hint = "state_bytes_per_token" in node.config or (
             isinstance(override, Mapping) and "state" in override
         )
