@@ -18,13 +18,16 @@ from farabi.gpu.profile import hardware_profile
 from farabi.cards.schema import CardNotPreRegistered, Result, load_card, record_result
 from farabi.gpu.meter import VramMeter, tokens_per_second
 from farabi.gpu.queue import gpu_slot
-from farabi.micro.blocks import MicroLM, count_params
+from farabi.micro.blocks import MicroLM, build_baseline_graph_spec, count_params
+from farabi.profiles import load_profile
+from farabi.train.scratch import ScratchConfig, train_graph_scratch
 
 VOCAB = 256  # byte-level
 VAL_FRACTION = 0.1
 VAL_WINDOWS = 64  # fixed validation windows, so val_loss is comparable across runs
 LR = 1e-3
 MAX_GPU_MINUTES = 6 * 60  # no single GPU job over 6 hours without the owner's approval
+DEFAULT_PROFILE_PATH = Path(__file__).resolve().parents[3] / "profiles" / "8gb-laptop.yaml"
 
 
 @dataclass
@@ -61,6 +64,44 @@ def train_micro(cfg: MicroConfig, card_path: Path | None) -> MicroResult:
         empty = [n for n in ("hypothesis", "metric", "win_margin") if not (getattr(card, n) or "").strip()]
         if empty:  # refuse before spending GPU time, not after
             raise CardNotPreRegistered(f"{card.id}: empty {', '.join(empty)}; fill them before running")
+    if cfg.block == "baseline" and cfg.loops == 1:
+        precision = "bf16" if cfg.device == "cuda" else "fp32"
+        placement = "cuda:0" if cfg.device == "cuda" else "cpu"
+        spec = build_baseline_graph_spec(
+            vocab=VOCAB,
+            d_model=cfg.d_model,
+            n_layers=cfg.n_layers,
+            n_heads=cfg.n_heads,
+            max_seq_len=max(cfg.seq_len, 8192),
+            precision=precision,
+            placement=placement,
+        )
+        profile = load_profile(DEFAULT_PROFILE_PATH)
+        scratch_cfg = ScratchConfig(
+            seq_len=cfg.seq_len,
+            batch_size=cfg.batch_size,
+            max_steps=cfg.max_steps,
+            max_minutes=cfg.max_minutes,
+            seed=cfg.seed,
+            data_path=cfg.data_path,
+            device=cfg.device,
+            lr=LR,
+            val_fraction=VAL_FRACTION,
+            val_windows=VAL_WINDOWS,
+        )
+        if cfg.device == "cuda":
+            with gpu_slot(f"micro:{cfg.block}"):
+                sr = train_graph_scratch(spec, scratch_cfg, profile=profile, card_path=card_path)
+        else:
+            sr = train_graph_scratch(spec, scratch_cfg, profile=profile, card_path=card_path)
+        return MicroResult(
+            val_loss=sr.val_loss,
+            params=sr.distinct_params,
+            steps=sr.steps,
+            minutes=sr.monotonic_seconds / 60.0,
+            peak_vram_mib=sr.peak_vram_mib,
+        )
+
     try:
         if cfg.device == "cuda":
             with gpu_slot(f"micro:{cfg.block}"):

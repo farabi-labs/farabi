@@ -10,6 +10,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="farabi", description="Farabi micro-lab")
     sub = parser.add_subparsers(dest="command")
     _add_eval(sub)
+    _add_graph(sub)
     _add_leaderboard(sub)
     from farabi.micro.train import register_cli
 
@@ -77,6 +78,71 @@ def _eval(args) -> int:
         "gpu_hours": round(report.gpu_hours, 4),
     }, indent=2))
     return 0 if report.status == "ok" else 1
+
+
+def _add_graph(sub) -> None:
+    p = sub.add_parser("graph", help="validate and inspect GraphSpec YAML configurations")
+    graph_sub = p.add_subparsers(dest="graph_command", required=True)
+    pv = graph_sub.add_parser("validate", help="validate a GraphSpec against a HardwareProfile")
+    pv.add_argument("--graph", type=Path, required=True, help="path to GraphSpec YAML file")
+    pv.add_argument("--profile", type=Path, required=True, help="path to HardwareProfile YAML file")
+    pv.add_argument("--mode", default="eval", choices=["train", "eval", "decode"],
+                    help="execution mode to validate (default: eval)")
+    pv.set_defaults(func=_graph_validate)
+
+
+def _graph_validate(args) -> int:
+    from farabi.core.graph import (
+        _ESTIMATOR_HINT_KEYS,
+        _iter_labeled_nodes,
+        load_graph_spec,
+        validate_graph,
+    )
+    from farabi.plugins import register_builtin_plugins
+    from farabi.profiles import estimate_graph_memory, load_profile
+
+    register_builtin_plugins()
+    try:
+        spec = load_graph_spec(args.graph)
+        profile = load_profile(args.profile)
+    except Exception as exc:
+        print(json.dumps({"valid": False, "errors": [f"{type(exc).__name__}: {exc}"]}, indent=2))
+        return 1
+
+    errors = validate_graph(spec, profile, mode=args.mode)
+    estimator_nodes: dict[str, dict] = {}
+    for label, node in _iter_labeled_nodes(spec):
+        entry = {"precision": node.precision, "placement": node.placement}
+        for hint_key in _ESTIMATOR_HINT_KEYS:
+            if hint_key in node.config:
+                entry[hint_key] = node.config[hint_key]
+        estimator_nodes[label] = entry
+
+    estimate_dict = None
+    try:
+        est = estimate_graph_memory({"nodes": estimator_nodes}, profile)
+        estimate_dict = {
+            "weights_mib": est.weights_mib,
+            "state_mib": est.state_mib,
+            "transient_mib": est.transient_mib,
+            "idle_context_mib": est.idle_context_mib,
+            "total_estimated_mib": est.total_estimated_mib,
+            "fits": est.fits,
+            "breakdown": est.breakdown,
+        }
+    except ValueError:
+        estimate_dict = None
+
+    payload = {
+        "valid": not errors,
+        "graph": spec.id,
+        "profile": profile.id,
+        "mode": args.mode,
+        "estimate": estimate_dict,
+        "errors": errors,
+    }
+    print(json.dumps(payload, indent=2))
+    return 0 if not errors else 1
 
 
 def _add_leaderboard(sub) -> None:

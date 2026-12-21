@@ -1,0 +1,244 @@
+"""Tests for pre-flight smoke gate and GraphSpec scratch trainer."""
+
+from __future__ import annotations
+
+import json
+import math
+from pathlib import Path
+
+import pytest
+import torch
+
+from farabi.cards.schema import ExperimentCard, load_card, save_card
+from farabi.core.graph import GraphSpec, NodeSpec, build_model
+from farabi.plugins import register_builtin_plugins
+from farabi.profiles import load_profile
+from farabi.train.scratch import ScratchConfig, ScratchResult, train_graph_scratch
+from farabi.train.smoke import run_preflight_smoke
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+PROFILE_8GB = REPO_ROOT / "profiles" / "8gb-laptop.yaml"
+
+
+def _make_cpu_spec(
+    *,
+    vocab_size: int = 256,
+    d_model: int = 32,
+    n_heads: int = 4,
+    n_kv_heads: int = 2,
+    shared_layers: bool = False,
+    tied: bool = True,
+    precision: str = "fp32",
+    placement: str = "cpu",
+) -> GraphSpec:
+    encoder = NodeSpec(
+        plugin="byte",
+        kind="encoder",
+        config={"vocab_size": vocab_size, "d_model": d_model, "max_seq_len": 128},
+        precision=precision,
+        placement=placement,
+    )
+    if shared_layers:
+        nodes = {
+            "attn_0": NodeSpec(
+                plugin="softmax_attn",
+                kind="mixer",
+                config={
+                    "d_model": d_model,
+                    "n_heads": n_heads,
+                    "n_kv_heads": n_kv_heads,
+                    "bias": False,
+                },
+                precision=precision,
+                placement=placement,
+            ),
+            "mlp_0": NodeSpec(
+                plugin="mlp",
+                kind="channel",
+                config={"d_model": d_model, "expansion": 2, "activation": "gelu"},
+                precision=precision,
+                placement=placement,
+            ),
+        }
+        steps = ["attn_0", "mlp_0", "attn_0", "mlp_0"]
+    else:
+        nodes = {
+            "attn_0": NodeSpec(
+                plugin="softmax_attn",
+                kind="mixer",
+                config={
+                    "d_model": d_model,
+                    "n_heads": n_heads,
+                    "n_kv_heads": n_kv_heads,
+                    "bias": False,
+                },
+                precision=precision,
+                placement=placement,
+            ),
+            "mlp_0": NodeSpec(
+                plugin="mlp",
+                kind="channel",
+                config={"d_model": d_model, "expansion": 2, "activation": "gelu"},
+                precision=precision,
+                placement=placement,
+            ),
+        }
+        steps = ["attn_0", "mlp_0"]
+
+    lm_head_cfg: dict[str, object] = {"d_model": d_model, "vocab_size": vocab_size}
+    if tied:
+        lm_head_cfg["tied_from"] = "encoder.embed.weight"
+
+    return GraphSpec(
+        schema_version=1,
+        id="tiny-cpu-baseline",
+        description="Tiny CPU baseline graph for smoke and scratch trainer tests.",
+        license="MIT",
+        origin="scratch",
+        target_profile="8gb-laptop",
+        encoder=encoder,
+        nodes=nodes,
+        depth_schedule={"plugin": "sequential", "steps": steps},
+        memory=None,
+        readouts={
+            "lm_head": NodeSpec(
+                plugin="lm_head",
+                kind="readout",
+                config=lm_head_cfg,
+                precision=precision,
+                placement=placement,
+            )
+        },
+    )
+
+
+def _synthetic_bytes(tmp_path: Path) -> Path:
+    path = tmp_path / "synthetic.txt"
+    path.write_bytes(b"the quick brown fox jumps over the lazy dog. " * 120)
+    return path
+
+
+def test_preflight_smoke_passes_on_cpu_baseline():
+    register_builtin_plugins()
+    spec = _make_cpu_spec()
+    model = build_model(spec, mode="train")
+    sample_tokens = torch.randint(0, 256, (2, 17))
+    res = run_preflight_smoke(
+        model,
+        sample_tokens,
+        device="cpu",
+        train_len=1024,
+        val_len=256,
+    )
+    assert res["ok"] is True
+    assert math.isfinite(res["loss"])
+    assert res["finite_grads"] is True
+    # Grads must be cleared after the smoke gate completes.
+    assert all(p.grad is None for p in model.parameters())
+
+
+def test_preflight_smoke_rejects_empty_split():
+    register_builtin_plugins()
+    spec = _make_cpu_spec()
+    model = build_model(spec, mode="train")
+    sample_tokens = torch.randint(0, 256, (2, 17))
+    with pytest.raises(ValueError, match="train_len"):
+        run_preflight_smoke(model, sample_tokens, device="cpu", train_len=0, val_len=128)
+    with pytest.raises(ValueError, match="val_len"):
+        run_preflight_smoke(model, sample_tokens, device="cpu", train_len=128, val_len=0)
+
+
+def test_preflight_smoke_rejects_short_sample_tokens():
+    register_builtin_plugins()
+    spec = _make_cpu_spec()
+    model = build_model(spec, mode="train")
+    with pytest.raises(ValueError, match="seq"):
+        run_preflight_smoke(
+            model, torch.randint(0, 256, (2, 1)), device="cpu", train_len=128, val_len=64
+        )
+
+
+def test_train_graph_scratch_emits_events_and_records_distinct_and_active_params(tmp_path):
+    data_path = _synthetic_bytes(tmp_path)
+    events_path = tmp_path / "events.jsonl"
+    card_path = tmp_path / "card.yaml"
+    save_card(
+        ExperimentCard(
+            id="graph-001",
+            track="explore",
+            axis="baseline",
+            rung="micro",
+            hypothesis="Shared-layer CPU graph trains cleanly and logs events.",
+            change="none",
+            metric="val_loss",
+            win_margin="lower val_loss",
+            gpu_budget_hours=0.1,
+            baseline_id=None,
+            result=None,
+        ),
+        card_path,
+    )
+
+    spec = _make_cpu_spec(shared_layers=True)
+    profile = load_profile(PROFILE_8GB)
+    cfg = ScratchConfig(
+        seq_len=16,
+        batch_size=4,
+        max_steps=5,
+        max_minutes=1.0,
+        seed=0,
+        data_path=data_path,
+        device="cpu",
+    )
+    r = train_graph_scratch(
+        spec,
+        cfg,
+        profile=profile,
+        card_path=card_path,
+        events_path=events_path,
+    )
+    assert isinstance(r, ScratchResult)
+    assert math.isfinite(r.val_loss)
+    assert r.steps == 5
+    assert r.distinct_params > 0
+    assert r.active_params > 0
+    assert r.active_params > r.distinct_params  # shared_layers executed twice
+    assert r.wall_seconds >= 0.0
+    assert r.monotonic_seconds >= 0.0
+
+    events = [json.loads(line) for line in events_path.read_text(encoding="utf-8").splitlines()]
+    types = [ev["type"] for ev in events]
+    assert "run_started" in types
+    assert "preflight_result" in types
+    assert "step_metrics" in types
+    assert "run_finished" in types
+    assert all(ev["schema_version"] == 1 for ev in events)
+    assert types.count("step_metrics") == 5
+
+    card = load_card(card_path)
+    assert card.result is not None
+    assert card.result.status == "measured"
+    assert card.result.scores["val_loss"] == pytest.approx(r.val_loss)
+    assert card.result.scores["distinct_params"] == float(r.distinct_params)
+    assert card.result.scores["active_per_token"] == float(r.active_params)
+    assert "wall_seconds" in card.result.scores
+    assert "monotonic_seconds" in card.result.scores
+    assert card.result.hardware is not None
+
+
+def test_train_graph_scratch_rejects_invalid_graph_before_training(tmp_path):
+    data_path = _synthetic_bytes(tmp_path)
+    events_path = tmp_path / "events.jsonl"
+    spec = _make_cpu_spec(precision="fp8")
+    profile = load_profile(PROFILE_8GB)
+    cfg = ScratchConfig(
+        seq_len=16,
+        batch_size=4,
+        max_steps=2,
+        max_minutes=1.0,
+        seed=0,
+        data_path=data_path,
+        device="cpu",
+    )
+    with pytest.raises(ValueError, match="fp8"):
+        train_graph_scratch(spec, cfg, profile=profile, events_path=events_path)
