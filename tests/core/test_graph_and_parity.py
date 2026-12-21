@@ -1,0 +1,376 @@
+"""Tests for GraphSpec YAML schema, validation, ModularModel, and dual-mode parity."""
+
+from __future__ import annotations
+
+import copy
+from pathlib import Path
+
+import pytest
+import torch
+import yaml
+
+from farabi.core.contracts import ExecContext, PluginMeta
+from farabi.core.graph import (
+    GraphSpec,
+    NodeSpec,
+    build_model,
+    load_graph_spec,
+    save_graph_spec,
+    validate_graph,
+)
+from farabi.core.registry import PluginRegistry
+from farabi.core.state import CoreState
+from farabi.plugins import register_builtin_plugins
+from farabi.profiles import HardwareProfile, load_profile
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+BASELINE_YAML = REPO_ROOT / "configs" / "graphs" / "micro-transformer-baseline.yaml"
+PROFILE_8GB = REPO_ROOT / "profiles" / "8gb-laptop.yaml"
+
+
+def _make_tiny_spec(
+    *,
+    vocab_size: int = 64,
+    d_model: int = 64,
+    n_heads: int = 4,
+    n_kv_heads: int = 2,
+    precision: str = "fp32",
+    placement: str = "cpu",
+    tied: bool = True,
+    shared_layers: bool = False,
+) -> GraphSpec:
+    encoder = NodeSpec(
+        plugin="byte",
+        kind="encoder",
+        config={"vocab_size": vocab_size, "d_model": d_model, "max_seq_len": 128},
+        precision=precision,
+        placement=placement,
+    )
+    if shared_layers:
+        nodes = {
+            "attn_0": NodeSpec(
+                plugin="softmax_attn",
+                kind="mixer",
+                config={
+                    "d_model": d_model,
+                    "n_heads": n_heads,
+                    "n_kv_heads": n_kv_heads,
+                    "bias": False,
+                },
+                precision=precision,
+                placement=placement,
+            ),
+            "mlp_0": NodeSpec(
+                plugin="mlp",
+                kind="channel",
+                config={"d_model": d_model, "expansion": 2, "activation": "gelu"},
+                precision=precision,
+                placement=placement,
+            ),
+        }
+        steps = ["attn_0", "mlp_0", "attn_0", "mlp_0"]
+    else:
+        nodes = {
+            "attn_0": NodeSpec(
+                plugin="softmax_attn",
+                kind="mixer",
+                config={
+                    "d_model": d_model,
+                    "n_heads": n_heads,
+                    "n_kv_heads": n_kv_heads,
+                    "bias": False,
+                },
+                precision=precision,
+                placement=placement,
+            ),
+            "mlp_0": NodeSpec(
+                plugin="mlp",
+                kind="channel",
+                config={"d_model": d_model, "expansion": 2, "activation": "gelu"},
+                precision=precision,
+                placement=placement,
+            ),
+            "attn_1": NodeSpec(
+                plugin="softmax_attn",
+                kind="mixer",
+                config={
+                    "d_model": d_model,
+                    "n_heads": n_heads,
+                    "n_kv_heads": n_kv_heads,
+                    "bias": False,
+                },
+                precision=precision,
+                placement=placement,
+            ),
+            "mlp_1": NodeSpec(
+                plugin="mlp",
+                kind="channel",
+                config={"d_model": d_model, "expansion": 2, "activation": "gelu"},
+                precision=precision,
+                placement=placement,
+            ),
+        }
+        steps = ["attn_0", "mlp_0", "attn_1", "mlp_1"]
+
+    lm_head_cfg: dict[str, object] = {"d_model": d_model, "vocab_size": vocab_size}
+    if tied:
+        lm_head_cfg["tied_from"] = "encoder.embed.weight"
+
+    return GraphSpec(
+        schema_version=1,
+        id="tiny-test",
+        description="Tiny graph for unit tests",
+        license="MIT",
+        origin="scratch",
+        target_profile="8gb-laptop",
+        encoder=encoder,
+        nodes=nodes,
+        depth_schedule={"plugin": "sequential", "steps": steps},
+        memory=None,
+        readouts={
+            "lm_head": NodeSpec(
+                plugin="lm_head",
+                kind="readout",
+                config=lm_head_cfg,
+                precision=precision,
+                placement=placement,
+            )
+        },
+    )
+
+
+def _fresh_registry() -> PluginRegistry:
+    return register_builtin_plugins(PluginRegistry())
+
+
+def test_graph_spec_round_trip_yaml(tmp_path: Path) -> None:
+    spec = load_graph_spec(BASELINE_YAML)
+    out_path = tmp_path / "nested" / "round_trip.yaml"
+    save_graph_spec(spec, out_path)
+    reloaded = load_graph_spec(out_path)
+
+    assert reloaded.to_dict() == spec.to_dict()
+    assert reloaded.schema_version == 1
+    assert reloaded.origin == "scratch"
+    assert reloaded.target_profile == "8gb-laptop"
+
+    profile = load_profile(PROFILE_8GB)
+    registry = _fresh_registry()
+    errors = validate_graph(spec, profile, mode="eval", registry=registry)
+    assert errors == [], f"Baseline YAML failed validation: {errors}"
+
+
+def test_graph_missing_precision_or_bad_node_ref_fails_validation(tmp_path: Path) -> None:
+    registry = _fresh_registry()
+    profile = load_profile(PROFILE_8GB)
+
+    # 1. Missing precision via YAML load on a body node.
+    raw = _make_tiny_spec().to_dict()
+    del raw["nodes"]["attn_0"]["precision"]
+    bad_yaml = tmp_path / "missing_precision.yaml"
+    bad_yaml.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    spec_missing_prec = load_graph_spec(bad_yaml)
+    errors = validate_graph(spec_missing_prec, profile, mode="eval", registry=registry)
+    assert any("precision" in e for e in errors)
+    with pytest.raises(ValueError, match="precision"):
+        build_model(spec_missing_prec, mode="eval", registry=registry, profile=profile)
+
+    # 2. Missing precision on encoder.
+    spec_bad_enc = _make_tiny_spec()
+    spec_bad_enc.encoder.precision = ""  # type: ignore[assignment]
+    errors_enc = validate_graph(spec_bad_enc, profile, mode="eval", registry=registry)
+    assert any("encoder" in e and "precision" in e for e in errors_enc)
+
+    # 3. Missing precision on readout.
+    spec_bad_ro = _make_tiny_spec()
+    spec_bad_ro.readouts["lm_head"].precision = None  # type: ignore[assignment]
+    errors_ro = validate_graph(spec_bad_ro, profile, mode="eval", registry=registry)
+    assert any("lm_head" in e and "precision" in e for e in errors_ro)
+
+    # 4. Missing placement.
+    spec_bad_place = _make_tiny_spec()
+    spec_bad_place.nodes["mlp_0"].placement = ""
+    errors_place = validate_graph(spec_bad_place, profile, mode="eval", registry=registry)
+    assert any("placement" in e for e in errors_place)
+
+    # 5. Unknown node reference in depth_schedule.steps.
+    spec_bad_ref = _make_tiny_spec()
+    spec_bad_ref.depth_schedule["steps"] = ["attn_0", "does_not_exist"]
+    errors_ref = validate_graph(spec_bad_ref, profile, mode="eval", registry=registry)
+    assert any("does_not_exist" in e for e in errors_ref)
+
+    # 6. build_model fails before allocating any plugin weights even when profile=None.
+    calls = 0
+
+    class _SpyModule(torch.nn.Module):
+        def __init__(self, **kwargs: object) -> None:
+            nonlocal calls
+            super().__init__()
+            calls += 1
+
+    spy_registry = PluginRegistry()
+    register_builtin_plugins(spy_registry)
+    spy_registry.register(
+        PluginMeta(
+            name="spy",
+            kind="mixer",
+            version="0.1.0",
+            state_scaling="none",
+            supported_precisions=("fp32",),
+        ),
+        _SpyModule,
+    )
+    spec_no_alloc = copy.deepcopy(_make_tiny_spec())
+    spec_no_alloc.nodes["attn_0"] = NodeSpec(
+        plugin="spy",
+        kind="mixer",
+        config={},
+        precision="fp32",
+        placement="cpu",
+    )
+    spec_no_alloc.depth_schedule["steps"].append("missing_node")
+    with pytest.raises(ValueError, match="missing_node"):
+        build_model(spec_no_alloc, mode="eval", registry=spy_registry, profile=None)
+    assert calls == 0
+
+
+def test_validate_graph_enforces_live_modes_cpu_offload_and_memory_budget() -> None:
+    registry = _fresh_registry()
+    no_offload_profile = HardwareProfile(
+        id="gpu-only",
+        vram_total_mib=8192,
+        torch_usable_mib=8000,
+        idle_context_mib=550,
+        vram_budget_mib=7500,
+        ram_gb=16.0,
+        target_context=1024,
+        allow_cpu_offload=False,
+    )
+
+    cpu_spec = _make_tiny_spec(precision="fp32", placement="cpu")
+    errors = validate_graph(cpu_spec, no_offload_profile, mode="eval", registry=registry)
+    assert any("offload" in e.lower() for e in errors)
+
+    nf4_spec = _make_tiny_spec(precision="nf4", placement="cuda:0")
+    errors_nf4 = validate_graph(nf4_spec, no_offload_profile, mode="eval", registry=registry)
+    assert any("nf4" in e for e in errors_nf4)
+
+    disk_spec = _make_tiny_spec(precision="fp32", placement="disk-paged")
+    errors_disk = validate_graph(disk_spec, no_offload_profile, mode="eval", registry=registry)
+    assert any("disk-paged" in e for e in errors_disk)
+
+    bad_plugin_spec = _make_tiny_spec()
+    bad_plugin_spec.nodes["attn_0"].plugin = "nonexistent_mixer"
+    errors_plug = validate_graph(bad_plugin_spec, no_offload_profile, mode="eval", registry=registry)
+    assert any("nonexistent_mixer" in e for e in errors_plug)
+
+    tight_profile = HardwareProfile(
+        id="tiny",
+        vram_total_mib=1024,
+        torch_usable_mib=1024,
+        idle_context_mib=550,
+        vram_budget_mib=600,
+        ram_gb=16.0,
+        target_context=128,
+        allow_cpu_offload=True,
+    )
+    huge_spec = _make_tiny_spec(precision="fp32", placement="cuda:0")
+    huge_spec.nodes["attn_0"].config["param_count"] = 20_000_000  # ~76 MiB fp32 -> total > 600 MiB
+    errors_mem = validate_graph(huge_spec, tight_profile, mode="eval", registry=registry)
+    assert any("budget" in e.lower() or "fit" in e.lower() or "vram" in e.lower() for e in errors_mem)
+
+
+def test_modular_model_full_vs_incremental_decode_parity() -> None:
+    torch.manual_seed(42)
+    registry = _fresh_registry()
+    profile = load_profile(PROFILE_8GB)
+    spec = _make_tiny_spec(
+        vocab_size=64,
+        d_model=64,
+        n_heads=4,
+        n_kv_heads=2,
+        precision="fp32",
+        placement="cpu",
+        tied=True,
+    )
+    model = build_model(spec, mode="eval", registry=registry, profile=profile)
+    model.eval()
+
+    # Verify tied_from actually binds the exact same Parameter object.
+    assert model.readouts["lm_head"].weight is model.encoder.embed.weight
+
+    tokens = torch.randint(0, 64, (2, 10))
+    with torch.no_grad():
+        full_out, full_state = model(tokens, state=None, ctx=ExecContext("eval", seq_len=10))
+        assert full_state is None
+        full_logits = full_out["logits"]
+
+        # Prefill 4 tokens (with state=None in decode mode should allocate CoreState).
+        prefill_out, state = model(
+            tokens[:, :4], state=None, ctx=ExecContext("decode", seq_len=4)
+        )
+        assert isinstance(state, CoreState)
+        assert state.step == 4
+        chunks = [prefill_out["logits"]]
+
+        # Incremental decode 6 single tokens.
+        for t in range(4, 10):
+            step_out, state = model(
+                tokens[:, t : t + 1], state=state, ctx=ExecContext("decode", seq_len=1)
+            )
+            assert state is not None
+            assert state.step == t + 1
+            chunks.append(step_out["logits"])
+
+        inc_logits = torch.cat(chunks, dim=1)
+
+    assert full_logits.shape == (2, 10, 64)
+    assert inc_logits.shape == (2, 10, 64)
+    assert torch.allclose(full_logits, inc_logits, atol=1e-5, rtol=1e-5)
+
+
+def test_shared_node_counts_distinct_once_and_active_twice() -> None:
+    registry = _fresh_registry()
+    profile = load_profile(PROFILE_8GB)
+    spec = _make_tiny_spec(
+        vocab_size=64,
+        d_model=64,
+        n_heads=4,
+        n_kv_heads=2,
+        precision="fp32",
+        placement="cpu",
+        tied=False,
+        shared_layers=True,
+    )
+    model = build_model(spec, mode="eval", registry=registry, profile=profile)
+    counts = model.count_params()
+
+    attn_params = sum(p.numel() for p in model.nodes["attn_0"].parameters())
+    mlp_params = sum(p.numel() for p in model.nodes["mlp_0"].parameters())
+    assert counts["active_per_token"] - counts["distinct"] == attn_params + mlp_params
+    assert counts["active_per_token"] > counts["distinct"]
+
+    # Non-shared, untied graph has distinct == active_per_token.
+    unshared_spec = _make_tiny_spec(tied=False, shared_layers=False)
+    unshared_model = build_model(unshared_spec, mode="eval", registry=registry, profile=profile)
+    unshared_counts = unshared_model.count_params()
+    assert unshared_counts["distinct"] == unshared_counts["active_per_token"]
+
+
+def test_logits_to_keep_matches_last_token_logits() -> None:
+    torch.manual_seed(7)
+    registry = _fresh_registry()
+    profile = load_profile(PROFILE_8GB)
+    spec = _make_tiny_spec(precision="fp32", placement="cpu", tied=True)
+    model = build_model(spec, mode="eval", registry=registry, profile=profile)
+    model.eval()
+
+    tokens = torch.randint(0, 64, (2, 10))
+    with torch.no_grad():
+        full_out, _ = model(tokens, state=None, ctx=ExecContext("eval", seq_len=10))
+        last_out, _ = model(
+            tokens, state=None, ctx=ExecContext("eval", seq_len=10, logits_to_keep=1)
+        )
+
+    assert last_out["logits"].shape == (2, 1, 64)
+    assert torch.allclose(last_out["logits"], full_out["logits"][:, -1:, :], atol=1e-5, rtol=1e-5)
