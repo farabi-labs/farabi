@@ -1,0 +1,11 @@
+# Unmeasured template for a multi-GPU node (per-GPU VRAM figures).
+id: multi-gpu-template
+vram_total_mib: 81920
+torch_usable_mib: null
+idle_context_mib: 1200
+vram_budget_mib: 76000
+ram_gb: 512.0
+target_context: 131072
+allow_cpu_offload: false
+num_gpus: 8
+measured: false

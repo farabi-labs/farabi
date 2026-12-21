@@ -1,0 +1,11 @@
+# Unmeasured reference profile for a 24 GB workstation GPU.
+id: 24gb-workstation
+vram_total_mib: 24576
+torch_usable_mib: null
+idle_context_mib: 700
+vram_budget_mib: 22500
+ram_gb: 64.0
+target_context: 32768
+allow_cpu_offload: true
+num_gpus: 1
+measured: false

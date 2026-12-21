@@ -1,0 +1,11 @@
+# Unmeasured reference profile for an 80 GB H100 GPU.
+id: 80gb-h100
+vram_total_mib: 81920
+torch_usable_mib: null
+idle_context_mib: 1000
+vram_budget_mib: 78000
+ram_gb: 256.0
+target_context: 131072
+allow_cpu_offload: false
+num_gpus: 1
+measured: false
