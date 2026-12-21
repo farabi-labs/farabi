@@ -16,8 +16,11 @@ from farabi.core.contracts import ExecContext, PlacementSpec, PrecisionSpec
 from farabi.core.registry import REGISTRY, PluginRegistry
 from farabi.core.state import CoreState
 from farabi.profiles import (
+    BYTES_PER_PARAM,
     HardwareProfile,
+    MemoryEstimate,
     estimate_graph_memory,
+    normalize_placement,
     validate_precision_placement,
 )
 
@@ -352,27 +355,93 @@ def _validate_graph_static(
     return errors, labeled_nodes
 
 
-def validate_graph(
-    spec: GraphSpec,
-    profile: HardwareProfile,
-    *,
-    mode: str = "eval",
-    registry: PluginRegistry = REGISTRY,
-) -> list[str]:
-    """Validate a GraphSpec against ``registry`` and ``profile`` before allocation.
+def _is_positive_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
 
-    Checks plugin existence, supported precisions, schedule node references,
-    explicit precision/placement, ``SUPPORTED_LIVE_MODES``, ``allow_cpu_offload``,
-    ``tied_from`` targets, and total-VRAM budget via ``estimate_graph_memory``.
-    """
-    errors, labeled_nodes = _validate_graph_static(
-        spec,
-        mode=mode,
-        allow_cpu_offload=profile.allow_cpu_offload,
-        registry=registry,
-    )
 
+def _infer_builtin_hints(node: NodeSpec) -> tuple[float, float] | None:
+    """Estimate (param_count, state_bytes_per_token) for built-in Phase 1 baseline plugins."""
+    key = (node.kind, node.plugin)
+    cfg = node.config
+    if key == ("encoder", "byte"):
+        vocab_size = cfg.get("vocab_size", 256)
+        d_model = cfg.get("d_model", 256)
+        if not (_is_positive_int(vocab_size) and _is_positive_int(d_model)):
+            raise ValueError(
+                f"invalid encoder/byte config for estimation: vocab_size={vocab_size!r}, d_model={d_model!r}"
+            )
+        return float(vocab_size * d_model), 0.0
+
+    if key == ("mixer", "softmax_attn"):
+        d_model = cfg.get("d_model")
+        n_heads = cfg.get("n_heads")
+        n_kv_heads = cfg.get("n_kv_heads")
+        kv_heads = n_heads if n_kv_heads is None else n_kv_heads
+        bias = bool(cfg.get("bias", False))
+        if not (_is_positive_int(d_model) and _is_positive_int(n_heads) and _is_positive_int(kv_heads)):
+            raise ValueError(
+                f"invalid mixer/softmax_attn config for estimation: "
+                f"d_model={d_model!r}, n_heads={n_heads!r}, n_kv_heads={kv_heads!r}"
+            )
+        if d_model % n_heads != 0:
+            raise ValueError(f"d_model={d_model} must be divisible by n_heads={n_heads}")
+        if n_heads % kv_heads != 0:
+            raise ValueError(f"n_heads={n_heads} must be divisible by n_kv_heads={kv_heads}")
+        head_dim = d_model // n_heads
+        q_out = n_heads * head_dim
+        kv_out = kv_heads * head_dim
+        params = 2 * d_model + d_model * q_out + 2 * d_model * kv_out + q_out * d_model
+        if bias:
+            params += q_out + 2 * kv_out + d_model
+        prec = node.precision.strip() if isinstance(node.precision, str) else ""
+        elem_bytes = BYTES_PER_PARAM.get(prec, 0.0)
+        state_bpt = 2.0 * kv_heads * head_dim * elem_bytes
+        return float(params), state_bpt
+
+    if key == ("channel", "mlp"):
+        d_model = cfg.get("d_model")
+        expansion = cfg.get("expansion", 4)
+        activation = cfg.get("activation", "gelu")
+        if not (
+            _is_positive_int(d_model)
+            and _is_positive_int(expansion)
+            and activation in ("gelu", "swiglu")
+        ):
+            raise ValueError(
+                f"invalid channel/mlp config for estimation: "
+                f"d_model={d_model!r}, expansion={expansion!r}, activation={activation!r}"
+            )
+        hidden_dim = d_model * expansion
+        if activation == "gelu":
+            params = 2 * d_model + d_model * hidden_dim + hidden_dim + hidden_dim * d_model + d_model
+        else:
+            params = 2 * d_model + 3 * d_model * hidden_dim
+        return float(params), 0.0
+
+    if key == ("readout", "lm_head"):
+        d_model = cfg.get("d_model")
+        vocab_size = cfg.get("vocab_size")
+        if not (_is_positive_int(d_model) and _is_positive_int(vocab_size)):
+            raise ValueError(
+                f"invalid readout/lm_head config for estimation: "
+                f"d_model={d_model!r}, vocab_size={vocab_size!r}"
+            )
+        tied_from = cfg.get("tied_from")
+        if isinstance(tied_from, str) and tied_from.strip():
+            params = 2 * d_model
+        else:
+            params = 2 * d_model + vocab_size * d_model
+        return float(params), 0.0
+
+    return None
+
+
+def _build_estimator_nodes(
+    labeled_nodes: list[tuple[str, NodeSpec]],
+) -> tuple[dict[str, dict[str, Any]], list[str]]:
     estimator_nodes: dict[str, dict[str, Any]] = {}
+    hint_errors: list[str] = []
+
     for label, node in labeled_nodes:
         entry: dict[str, Any] = {
             "precision": node.precision,
@@ -381,8 +450,59 @@ def validate_graph(
         for hint_key in _ESTIMATOR_HINT_KEYS:
             if hint_key in node.config:
                 entry[hint_key] = node.config[hint_key]
+
+        override = node.config.get("estimated_bytes")
+        has_weight_hint = "param_count" in node.config or "estimated_bytes" in node.config
+        has_state_hint = "state_bytes_per_token" in node.config or (
+            isinstance(override, Mapping) and "state" in override
+        )
+        if not has_weight_hint or not has_state_hint:
+            try:
+                inferred = _infer_builtin_hints(node)
+            except ValueError as exc:
+                hint_errors.append(f"node {label!r}: {exc}")
+                estimator_nodes[label] = entry
+                continue
+            if inferred is not None:
+                inferred_params, inferred_state_bpt = inferred
+                if not has_weight_hint:
+                    entry["param_count"] = inferred_params
+                if not has_state_hint:
+                    entry["state_bytes_per_token"] = inferred_state_bpt
+            elif (
+                isinstance(node.placement, str)
+                and node.placement.strip()
+                and normalize_placement(node.placement) == "cuda"
+                and not has_weight_hint
+            ):
+                hint_errors.append(f"node {label!r} on CUDA lacks estimator hints")
+
         estimator_nodes[label] = entry
 
+    return estimator_nodes, hint_errors
+
+
+def validate_graph_with_estimate(
+    spec: GraphSpec,
+    profile: HardwareProfile,
+    *,
+    mode: str = "eval",
+    registry: PluginRegistry = REGISTRY,
+) -> tuple[list[str], MemoryEstimate | None]:
+    """Validate a GraphSpec against ``registry`` and ``profile`` and return its memory estimate."""
+    errors, labeled_nodes = _validate_graph_static(
+        spec,
+        mode=mode,
+        allow_cpu_offload=profile.allow_cpu_offload,
+        registry=registry,
+    )
+
+    estimator_nodes, hint_errors = _build_estimator_nodes(labeled_nodes)
+    errors.extend(hint_errors)
+    if hint_errors:
+        return errors, None
+
+    estimate: MemoryEstimate | None = None
     try:
         estimate = estimate_graph_memory({"nodes": estimator_nodes}, profile)
     except ValueError as exc:
@@ -396,6 +516,23 @@ def validate_graph(
                 f"transient={estimate.transient_mib:.1f}, idle={estimate.idle_context_mib:.1f})"
             )
 
+    return errors, estimate
+
+
+def validate_graph(
+    spec: GraphSpec,
+    profile: HardwareProfile,
+    *,
+    mode: str = "eval",
+    registry: PluginRegistry = REGISTRY,
+) -> list[str]:
+    """Validate a GraphSpec against ``registry`` and ``profile`` before allocation.
+
+    Checks plugin existence, supported precisions, schedule node references,
+    explicit precision/placement, ``SUPPORTED_LIVE_MODES``, ``allow_cpu_offload``,
+    ``tied_from`` targets, and total-VRAM budget via ``estimate_graph_memory``.
+    """
+    errors, _ = validate_graph_with_estimate(spec, profile, mode=mode, registry=registry)
     return errors
 
 
@@ -490,6 +627,9 @@ class ModularModel(nn.Module):
         if ctx is None:
             default_mode = "decode" if state is not None else self._mode
             ctx = ExecContext(mode=default_mode, seq_len=tokens.size(1))  # type: ignore[arg-type]
+
+        if state is not None and ctx.mode != "decode":
+            raise ValueError("CoreState can only be passed with ExecContext(mode='decode')")
 
         active_state = state
         if active_state is None and ctx.mode == "decode":

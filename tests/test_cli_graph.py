@@ -31,6 +31,8 @@ def test_cli_graph_validate_accepts_baseline_and_rejects_fp8(tmp_path, capsys):
     payload = json.loads(capsys.readouterr().out)
     assert payload["valid"] is True
     assert "total_estimated_mib" in payload["estimate"]
+    assert payload["estimate"]["weights_mib"] > 0.0
+    assert payload["estimate"]["state_mib"] > 0.0
     assert payload["estimate"]["fits"] is True
 
     bad_data = yaml.safe_load(BASELINE_YAML.read_text(encoding="utf-8"))

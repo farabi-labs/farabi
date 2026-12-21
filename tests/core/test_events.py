@@ -52,3 +52,16 @@ def test_event_emitter_is_thread_safe(tmp_path: Path) -> None:
     assert len(lines) == 100
     parsed = [json.loads(line) for line in lines]
     assert all(rec["schema_version"] == 1 and rec["type"] == "tick" for rec in parsed)
+
+
+def test_event_emitter_rejects_nan_and_inf(tmp_path: Path) -> None:
+    import pytest
+
+    log_path = tmp_path / "bad.jsonl"
+    emitter = EventEmitter(log_path)
+
+    for bad_value in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError):
+            emitter.emit("step_metrics", {"step": 1, "loss": bad_value})
+
+    assert not log_path.exists()

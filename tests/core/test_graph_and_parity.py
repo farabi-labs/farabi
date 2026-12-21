@@ -431,3 +431,141 @@ def test_depth_schedule_config_null_and_invalid_type() -> None:
     spec_bad.depth_schedule["config"] = "not-a-mapping"
     errors = validate_graph(spec_bad, profile, mode="eval", registry=registry)
     assert any("depth_schedule.config" in e for e in errors)
+
+
+def test_baseline_graph_estimates_nonzero_weights_and_state() -> None:
+    from farabi.core.graph import validate_graph_with_estimate
+
+    spec = load_graph_spec(BASELINE_YAML)
+    profile = load_profile(PROFILE_8GB)
+    registry = _fresh_registry()
+
+    errors, estimate = validate_graph_with_estimate(spec, profile, mode="eval", registry=registry)
+    assert errors == []
+    assert estimate is not None
+    assert estimate.fits is True
+    assert estimate.weights_mib > 0.0
+    assert estimate.state_mib > 0.0
+
+    # Inferred parameter count should match actual instantiated ModularModel distinct params.
+    model = build_model(spec, mode="eval", registry=registry, profile=profile)
+    distinct = model.count_params()["distinct"]
+    expected_weights_mib = (distinct * 2.0) / (1024 * 1024)
+    assert estimate.weights_mib == pytest.approx(expected_weights_mib, rel=1e-6)
+
+
+def test_unhinted_large_cuda_graph_fails_vram_budget() -> None:
+    from farabi.core.graph import validate_graph_with_estimate
+
+    d_model = 4096
+    n_layers = 16
+    vocab_size = 128256
+    nodes: dict[str, NodeSpec] = {}
+    steps: list[str] = []
+    for i in range(n_layers):
+        attn_id = f"attn_{i}"
+        mlp_id = f"mlp_{i}"
+        nodes[attn_id] = NodeSpec(
+            plugin="softmax_attn",
+            kind="mixer",
+            config={"d_model": d_model, "n_heads": 32, "n_kv_heads": 8, "bias": False},
+            precision="bf16",
+            placement="cuda:0",
+        )
+        nodes[mlp_id] = NodeSpec(
+            plugin="mlp",
+            kind="channel",
+            config={"d_model": d_model, "expansion": 4, "activation": "swiglu"},
+            precision="bf16",
+            placement="cuda:0",
+        )
+        steps.extend([attn_id, mlp_id])
+
+    spec = GraphSpec(
+        schema_version=1,
+        id="huge-unhinted",
+        description="~4.5B bf16 graph with no explicit estimator hints",
+        license="MIT",
+        origin="scratch",
+        target_profile="8gb-laptop",
+        encoder=NodeSpec(
+            plugin="byte",
+            kind="encoder",
+            config={"vocab_size": vocab_size, "d_model": d_model, "max_seq_len": 8192},
+            precision="bf16",
+            placement="cuda:0",
+        ),
+        nodes=nodes,
+        depth_schedule={"plugin": "sequential", "steps": steps},
+        memory=None,
+        readouts={
+            "lm_head": NodeSpec(
+                plugin="lm_head",
+                kind="readout",
+                config={
+                    "d_model": d_model,
+                    "vocab_size": vocab_size,
+                    "tied_from": "encoder.embed.weight",
+                },
+                precision="bf16",
+                placement="cuda:0",
+            )
+        },
+    )
+    profile = load_profile(PROFILE_8GB)
+    registry = _fresh_registry()
+
+    errors, estimate = validate_graph_with_estimate(spec, profile, mode="eval", registry=registry)
+    assert estimate is not None
+    assert estimate.fits is False
+    assert estimate.weights_mib > 8000.0
+    assert any("vram" in e.lower() or "budget" in e.lower() for e in errors)
+
+
+def test_unknown_cuda_plugin_without_hints_fails_loudly() -> None:
+    from farabi.core.graph import validate_graph_with_estimate
+
+    class _CustomMixer(torch.nn.Module):
+        def __init__(self, d_model: int = 32) -> None:
+            super().__init__()
+            self.proj = torch.nn.Linear(d_model, d_model)
+
+        def forward(self, x: torch.Tensor, state: object, ctx: ExecContext):
+            return self.proj(x), state
+
+    registry = _fresh_registry()
+    registry.register(
+        PluginMeta(
+            name="custom_mixer",
+            kind="mixer",
+            version="0.1.0",
+            state_scaling="O(1)",
+            supported_precisions=("bf16", "fp32"),
+        ),
+        _CustomMixer,
+    )
+    spec = _make_tiny_spec(precision="bf16", placement="cuda:0", tied=True)
+    spec.nodes["attn_0"] = NodeSpec(
+        plugin="custom_mixer",
+        kind="mixer",
+        config={"d_model": 64},
+        precision="bf16",
+        placement="cuda:0",
+    )
+    profile = load_profile(PROFILE_8GB)
+
+    errors, estimate = validate_graph_with_estimate(spec, profile, mode="eval", registry=registry)
+    assert estimate is None
+    assert any("lacks estimator hints" in e and "nodes.attn_0" in e for e in errors)
+
+
+def test_modular_model_rejects_state_in_non_decode_mode() -> None:
+    registry = _fresh_registry()
+    profile = load_profile(PROFILE_8GB)
+    spec = _make_tiny_spec(precision="fp32", placement="cpu", tied=True)
+    model = build_model(spec, mode="eval", registry=registry, profile=profile)
+    tokens = torch.randint(0, 64, (1, 4))
+
+    for bad_mode in ("eval", "train"):
+        with pytest.raises(ValueError, match="decode"):
+            model(tokens, state=CoreState(), ctx=ExecContext(mode=bad_mode, seq_len=4))

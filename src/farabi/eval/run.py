@@ -160,7 +160,7 @@ def run_eval(
     card_path: Path | None,
     data_dir: Path,
     limit: int | None = None,
-    parser_mode: str = "strict-v1",
+    parser_mode: str | None = None,
     norm_mode: str = "bfcl-loose",
 ) -> EvalReport:
     """Score one model on the suites. A held-out split needs final=True and is logged.
@@ -173,7 +173,7 @@ def run_eval(
         raise ValueError(f"unknown suites {unknown}; choose from {SUITES}")
     if split not in SPLITS:
         raise ValueError(f"unknown split {split!r}; expected one of {SPLITS}")
-    if parser_mode not in PARSER_MODES:
+    if parser_mode is not None and parser_mode not in PARSER_MODES:
         raise ValueError(f"unknown parser_mode {parser_mode!r}; expected one of {PARSER_MODES}")
     if norm_mode not in NORM_MODES:
         raise ValueError(f"unknown norm_mode {norm_mode!r}; expected one of {NORM_MODES}")
@@ -191,6 +191,7 @@ def run_eval(
     failure, gen = None, None
     decoding = "unknown"
     thinking = False
+    resolved_parser_mode = parser_mode if parser_mode is not None else "strict-v1"
     with gpu_slot(f"eval:{split}:{','.join(suites)}", lock_path=LOCK_PATH), VramMeter() as meter:
         wall_start = time.time()
         mono_start = time.monotonic()
@@ -198,6 +199,23 @@ def run_eval(
             raw_gen = gen_factory()
             decoding = getattr(raw_gen, "decoding", "unknown")
             thinking = bool(getattr(raw_gen, "thinking", False))
+            gen_parser_mode = getattr(raw_gen, "parser_mode", None)
+            if (
+                parser_mode is not None
+                and gen_parser_mode is not None
+                and parser_mode != gen_parser_mode
+            ):
+                raise ValueError(
+                    f"parser_mode mismatch: run_eval got {parser_mode!r}, "
+                    f"generator reports {gen_parser_mode!r}"
+                )
+            resolved_parser_mode = (
+                parser_mode if parser_mode is not None else (gen_parser_mode or "strict-v1")
+            )
+            if resolved_parser_mode not in PARSER_MODES:
+                raise ValueError(
+                    f"unknown parser_mode {resolved_parser_mode!r}; expected one of {PARSER_MODES}"
+                )
             gen = _RecordingGen(raw_gen)
         except ModelLoadError as e:
             failure = str(e)
@@ -225,7 +243,7 @@ def run_eval(
         gpu_hours = monotonic_seconds / 3600
 
     provenance = build_provenance(
-        parser_mode=parser_mode,
+        parser_mode=resolved_parser_mode,
         norm_mode=norm_mode,
         extractor_version=EXTRACTOR_VERSION,
         decoding=decoding,

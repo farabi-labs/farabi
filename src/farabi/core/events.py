@@ -26,7 +26,7 @@ class EventEmitter:
             "type": event_type,
             "payload": payload,
         }
-        line = json.dumps(record) + "\n"
+        line = json.dumps(record, allow_nan=False) + "\n"
         with self._lock:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             with self.path.open("a", encoding="utf-8") as fh:

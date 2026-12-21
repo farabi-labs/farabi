@@ -168,6 +168,31 @@ def test_byte_encoder_positions_match_incremental() -> None:
         enc(tokens[:, :1], 64, ExecContext(mode="decode", seq_len=1))
 
 
+def test_modular_model_initial_ce_loss_near_ln_vocab() -> None:
+    from farabi.core.graph import build_model
+    from farabi.micro.blocks import build_baseline_graph_spec
+
+    torch.manual_seed(0)
+    register_builtin_plugins()
+    spec = build_baseline_graph_spec(
+        vocab=256,
+        d_model=128,
+        n_layers=4,
+        n_heads=4,
+        max_seq_len=128,
+        precision="fp32",
+        placement="cpu",
+    )
+    model = build_model(spec, mode="eval")
+    model.eval()
+    tokens = torch.randint(0, 256, (2, 17))
+    x, y = tokens[:, :-1], tokens[:, 1:]
+    with torch.no_grad():
+        out, _ = model(x, state=None, ctx=ExecContext(mode="eval", seq_len=x.size(1)))
+        loss = F.cross_entropy(out["logits"].reshape(-1, 256), y.reshape(-1)).item()
+    assert loss < 12.0, f"Expected initial CE loss near ln(256) (~5.55-9), got {loss:.2f}"
+
+
 def test_sequential_schedule_passes_per_node_state() -> None:
     torch.manual_seed(5)
     nodes = torch.nn.ModuleDict(

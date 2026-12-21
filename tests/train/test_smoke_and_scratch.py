@@ -343,3 +343,45 @@ def test_micro_bridge_uses_fp32_on_cuda(tmp_path, monkeypatch):
     all_nodes = [spec.encoder, *spec.nodes.values(), *spec.readouts.values()]
     assert all(node.precision == "fp32" for node in all_nodes)
     assert all(node.placement == "cuda:0" for node in all_nodes)
+
+
+def test_train_graph_scratch_raises_on_nonfinite_step_loss(tmp_path, monkeypatch):
+    import farabi.train.scratch as scratch_mod
+
+    data_path = _synthetic_bytes(tmp_path)
+    events_path = tmp_path / "events.jsonl"
+    spec = _make_cpu_spec()
+    profile = load_profile(PROFILE_8GB)
+
+    real_ce = scratch_mod.F.cross_entropy
+    calls = 0
+
+    def _nan_ce(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        out = real_ce(*args, **kwargs)
+        # First call runs inside preflight smoke; fail on the first training step.
+        return out if calls == 1 else out * float("nan")
+
+    monkeypatch.setattr(scratch_mod.F, "cross_entropy", _nan_ce)
+
+    with pytest.raises(FloatingPointError, match="nan"):
+        train_graph_scratch(
+            spec,
+            ScratchConfig(
+                seq_len=16,
+                batch_size=4,
+                max_steps=2,
+                max_minutes=1.0,
+                seed=0,
+                data_path=data_path,
+                device="cpu",
+            ),
+            profile=profile,
+            events_path=events_path,
+        )
+
+    events = [json.loads(line) for line in events_path.read_text(encoding="utf-8").splitlines()]
+    types = [ev["type"] for ev in events]
+    assert "step_metrics" not in types
+    assert "run_failed" in types

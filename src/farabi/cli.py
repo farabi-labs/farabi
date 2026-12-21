@@ -92,14 +92,9 @@ def _add_graph(sub) -> None:
 
 
 def _graph_validate(args) -> int:
-    from farabi.core.graph import (
-        _ESTIMATOR_HINT_KEYS,
-        _iter_labeled_nodes,
-        load_graph_spec,
-        validate_graph,
-    )
+    from farabi.core.graph import load_graph_spec, validate_graph_with_estimate
     from farabi.plugins import register_builtin_plugins
-    from farabi.profiles import estimate_graph_memory, load_profile
+    from farabi.profiles import load_profile
 
     register_builtin_plugins()
     try:
@@ -109,18 +104,9 @@ def _graph_validate(args) -> int:
         print(json.dumps({"valid": False, "errors": [f"{type(exc).__name__}: {exc}"]}, indent=2))
         return 1
 
-    errors = validate_graph(spec, profile, mode=args.mode)
-    estimator_nodes: dict[str, dict] = {}
-    for label, node in _iter_labeled_nodes(spec):
-        entry = {"precision": node.precision, "placement": node.placement}
-        for hint_key in _ESTIMATOR_HINT_KEYS:
-            if hint_key in node.config:
-                entry[hint_key] = node.config[hint_key]
-        estimator_nodes[label] = entry
-
+    errors, est = validate_graph_with_estimate(spec, profile, mode=args.mode)
     estimate_dict = None
-    try:
-        est = estimate_graph_memory({"nodes": estimator_nodes}, profile)
+    if est is not None:
         estimate_dict = {
             "weights_mib": est.weights_mib,
             "state_mib": est.state_mib,
@@ -130,8 +116,6 @@ def _graph_validate(args) -> int:
             "fits": est.fits,
             "breakdown": est.breakdown,
         }
-    except ValueError:
-        estimate_dict = None
 
     payload = {
         "valid": not errors,

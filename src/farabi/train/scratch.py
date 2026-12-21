@@ -163,6 +163,9 @@ def _train_inner(
             outputs, _ = model(x, state=None, ctx=ctx)
             logits = outputs["logits"]
             loss = F.cross_entropy(logits.reshape(-1, logits.size(-1)).float(), y.reshape(-1))
+            loss_value = float(loss.item())
+            if not math.isfinite(loss_value):
+                raise FloatingPointError(f"loss is {loss_value} at step {steps + 1}")
             opt.zero_grad(set_to_none=True)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
@@ -173,7 +176,7 @@ def _train_inner(
                     "step_metrics",
                     {
                         "step": steps,
-                        "loss": float(loss.item()),
+                        "loss": loss_value,
                         "elapsed_monotonic_s": time.monotonic() - mono_start,
                     },
                 )

@@ -142,6 +142,33 @@ def test_hf_generator_rejects_unknown_parser_mode():
         HFGenerator("unused-model", "bf16", parser_mode="bogus")
 
 
+def test_run_eval_resolves_parser_mode_from_generator(tmp_path):
+    class XmlGen(FakeGenerator):
+        parser_mode = "xml-pylit-v1"
+
+    report = run_eval(
+        lambda: XmlGen([GOOD_CALL, "Hello!"]),
+        ["toolcall"],
+        "dev",
+        False,
+        None,
+        TINY,
+    )
+    assert report.status == "ok"
+    assert report.provenance["parser_version"] == "xml-pylit-v1"
+
+    with pytest.raises(ValueError, match="parser_mode"):
+        run_eval(
+            lambda: XmlGen([GOOD_CALL, "Hello!"]),
+            ["toolcall"],
+            "dev",
+            False,
+            None,
+            TINY,
+            parser_mode="strict-v1",
+        )
+
+
 def test_cli_leaderboard_writes_file(tmp_path):
     _card(tmp_path)
     assert cli.main(["leaderboard"]) == 0

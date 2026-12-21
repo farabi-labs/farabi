@@ -23,6 +23,8 @@ class ByteEncoder(nn.Module):
         vocab_size: int = 256,
         d_model: int = 256,
         max_seq_len: int = 8192,
+        init_std: float | None = None,
+        embed_scale: float | None = None,
     ) -> None:
         super().__init__()
         if vocab_size <= 0:
@@ -32,11 +34,23 @@ class ByteEncoder(nn.Module):
         if max_seq_len <= 0:
             raise ValueError(f"max_seq_len must be positive, got {max_seq_len}")
 
+        resolved_init_std = d_model**-0.5 if init_std is None else float(init_std)
+        resolved_embed_scale = math.sqrt(d_model) if embed_scale is None else float(embed_scale)
+        if not math.isfinite(resolved_init_std) or resolved_init_std <= 0:
+            raise ValueError(f"init_std must be finite and positive, got {init_std!r}")
+        if not math.isfinite(resolved_embed_scale):
+            raise ValueError(f"embed_scale must be finite, got {embed_scale!r}")
+
         self.vocab_size = vocab_size
         self.d_model = d_model
         self.max_seq_len = max_seq_len
+        self.init_std = resolved_init_std
+        self.embed_scale = resolved_embed_scale
 
         self.embed = nn.Embedding(vocab_size, d_model)
+        # Match MicroLM: std d^-0.5 keeps tied-readout initial logits near unit scale;
+        # embed_scale = sqrt(d) keeps token embeddings on the same scale as positions.
+        nn.init.normal_(self.embed.weight, std=self.init_std)
 
         position = torch.arange(max_seq_len, dtype=torch.float32).unsqueeze(1)
         div_term = torch.exp(
@@ -72,6 +86,6 @@ class ByteEncoder(nn.Module):
                 f"Position range [{step}, {end}) exceeds max_seq_len={self.max_seq_len}"
             )
 
-        hidden = self.embed(tokens)
+        hidden = self.embed(tokens) * self.embed_scale
         pos = self.pe[step:end].to(device=hidden.device, dtype=hidden.dtype).unsqueeze(0)
         return hidden + pos, end
