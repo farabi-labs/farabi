@@ -94,13 +94,31 @@ def test_load_profile_rejects_bad_schema(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="unknown keys"):
         load_profile(unknown_key)
 
-    over_budget = tmp_path / "over_budget.yaml"
-    over_budget.write_text(
+    bad_usable = tmp_path / "bad_usable.yaml"
+    bad_usable.write_text(
         yaml.safe_dump(
             {
                 "id": "tiny",
                 "vram_total_mib": 8000,
                 "torch_usable_mib": 8100,
+                "idle_context_mib": 500,
+                "vram_budget_mib": 7000,
+                "ram_gb": 16.0,
+                "target_context": 4096,
+                "allow_cpu_offload": True,
+            }
+        )
+    )
+    with pytest.raises(ValueError, match="torch_usable_mib"):
+        load_profile(bad_usable)
+
+    bad_budget = tmp_path / "bad_budget.yaml"
+    bad_budget.write_text(
+        yaml.safe_dump(
+            {
+                "id": "tiny",
+                "vram_total_mib": 8000,
+                "torch_usable_mib": 7900,
                 "idle_context_mib": 500,
                 "vram_budget_mib": 8500,
                 "ram_gb": 16.0,
@@ -109,8 +127,23 @@ def test_load_profile_rejects_bad_schema(tmp_path: Path) -> None:
             }
         )
     )
-    with pytest.raises(ValueError, match="vram_budget_mib|torch_usable_mib"):
-        load_profile(over_budget)
+    with pytest.raises(ValueError, match="vram_budget_mib"):
+        load_profile(bad_budget)
+
+    for non_finite in (".nan", ".inf", "-.inf"):
+        bad_ram = tmp_path / f"bad_ram_{non_finite.strip('.-')}.yaml"
+        bad_ram.write_text(
+            "id: tiny\n"
+            "vram_total_mib: 8000\n"
+            "torch_usable_mib: 7900\n"
+            "idle_context_mib: 500\n"
+            "vram_budget_mib: 7000\n"
+            f"ram_gb: {non_finite}\n"
+            "target_context: 4096\n"
+            "allow_cpu_offload: true\n"
+        )
+        with pytest.raises(ValueError, match="ram_gb"):
+            load_profile(bad_ram)
 
 
 def test_validate_accepts_all_supported_live_modes() -> None:
@@ -285,6 +318,26 @@ def test_estimate_graph_memory_formula_and_overrides() -> None:
             {"nodes": {"n": {"param_count": 10}}},
             profile,
         )
+
+    # Unknown keys in estimated_bytes fail loudly instead of silently defaulting to 0.0.
+    with pytest.raises(ValueError, match="typo_node.*weigths|weigths.*typo_node"):
+        estimate_graph_memory(
+            {"nodes": {"typo_node": {"estimated_bytes": {"weigths": 1024}}}},
+            profile,
+        )
+
+    # NaN / Inf values in numeric estimate fields fail loudly.
+    for bad_val in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError, match="estimated_bytes"):
+            estimate_graph_memory(
+                {"nodes": {"bad_num": {"estimated_bytes": {"weights": bad_val}}}},
+                profile,
+            )
+        with pytest.raises(ValueError, match="param_count"):
+            estimate_graph_memory(
+                {"nodes": {"bad_num": {"precision": "bf16", "param_count": bad_val}}},
+                profile,
+            )
 
 
 def test_profiles_package_has_no_heavy_imports() -> None:

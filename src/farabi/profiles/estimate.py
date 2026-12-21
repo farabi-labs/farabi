@@ -4,11 +4,13 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+import math
 from typing import Any
 
 from farabi.profiles.schema import HardwareProfile, normalize_placement
 
 MIB = 1024 * 1024
+_ESTIMATED_BYTES_KEYS = frozenset({"weights", "state", "transient"})
 
 BYTES_PER_PARAM: dict[str, float] = {
     "fp32": 4.0,
@@ -33,8 +35,13 @@ class MemoryEstimate:
 
 
 def _non_negative_number(value: Any, label: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
-        raise ValueError(f"{label}: expected non-negative number, got {value!r}")
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or value < 0
+    ):
+        raise ValueError(f"{label}: expected finite non-negative number, got {value!r}")
     return float(value)
 
 
@@ -64,6 +71,12 @@ def _estimate_node_bytes(
 
     if override is not None:
         if isinstance(override, Mapping):
+            unknown = sorted(set(override) - _ESTIMATED_BYTES_KEYS)
+            if unknown:
+                raise ValueError(
+                    f"node {node_id!r}.estimated_bytes has unknown keys {unknown}; "
+                    f"expected subset of {sorted(_ESTIMATED_BYTES_KEYS)}"
+                )
             override_dict = override
         else:
             override_weights_scalar = _non_negative_number(

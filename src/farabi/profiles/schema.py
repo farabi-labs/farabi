@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, fields
+import math
 from pathlib import Path
 from typing import Any
 
@@ -88,8 +89,8 @@ def load_profile(path: Path) -> HardwareProfile:
         )
 
     ram_gb = data["ram_gb"]
-    if not _is_number(ram_gb) or ram_gb <= 0:
-        raise ValueError(f"{file_path}: ram_gb must be a positive number")
+    if not _is_number(ram_gb) or not math.isfinite(ram_gb) or ram_gb <= 0:
+        raise ValueError(f"{file_path}: ram_gb must be a finite positive number")
 
     target_context = data["target_context"]
     if not _is_int(target_context) or target_context <= 0:
