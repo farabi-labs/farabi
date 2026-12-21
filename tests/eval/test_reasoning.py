@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 
-from farabi.eval.reasoning import load_reasoning, run_reasoning, score_answer
+from farabi.eval.reasoning import EXTRACTOR_VERSION, load_reasoning, run_reasoning, score_answer
 from farabi.models.fake import FakeGenerator
 
 FIXTURE = Path(__file__).parent / "fixtures" / "tiny" / "reasoning.jsonl"
@@ -53,3 +53,11 @@ def test_run_reasoning_scores_each_item_in_order():
     items = load_reasoning(FIXTURE, "dev")
     gen = FakeGenerator(["So the box holds 42", "I pick (B)."])
     assert run_reasoning(gen, items, seed=0) == [1.0, 0.0]
+
+
+def test_marker_answer_beats_trailing_percent():
+    assert EXTRACTOR_VERSION == "v2-marker-then-last"
+    assert score_answer("Final answer: 42\n(Wait, I am 100% confident)", "42") == 1.0
+    assert score_answer("#### 1,234\nconfidence 99%", "1234") == 1.0
+    assert score_answer("Final answer - (C)\nI hope this helps! Option B was wrong.", "C") == 1.0
+    assert score_answer("Final answer: see above.\nSo the total is 42.", "42") == 1.0

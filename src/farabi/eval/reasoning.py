@@ -11,8 +11,10 @@ from farabi.eval.toolcall import load_items
 from farabi.eval.types import Generator
 
 MAX_NEW_TOKENS = 512
+EXTRACTOR_VERSION = "v2-marker-then-last"
 LETTERS = "ABCDEFGHIJ"
 _NUMBER = re.compile(r"(?<![\d.])-?\d+(?:\.\d+)?")
+_MARKER = re.compile(r"(?:####|final answer\s*[:\-])\s*(.+)$", re.IGNORECASE | re.MULTILINE)
 # "I" followed by a lower-case word or an apostrophe ("I hope", "I'm") is the pronoun, not option I.
 _LETTER = re.compile(
     rf"(?<![A-Za-z0-9])(?:[{LETTERS.replace('I', '')}]|I(?!\s+[a-z]|['’]))(?![A-Za-z0-9])"
@@ -24,21 +26,42 @@ def _as_number(text: str) -> float | None:
     return float(text) if _NUMBER.fullmatch(text) else None
 
 
-def score_answer(text: str, gold: str) -> float:
-    """1.0 if the last number (gold numeric) or last option letter (gold A-J) in text equals gold.
+def _extract_number(text: str) -> float | None:
+    found = _NUMBER.findall(re.sub(r"(?<=\d),(?=\d{3})", "", text))
+    return float(found[-1]) if found else None
 
+
+def _extract_letter(text: str) -> str | None:
+    found = _LETTER.findall(text)
+    return found[-1] if found else None
+
+
+def _extract_with_marker(text: str, extractor):
+    matches = _MARKER.findall(text)
+    if matches:
+        val = extractor(matches[-1])
+        if val is not None:
+            return val
+    return extractor(text)
+
+
+def score_answer(text: str, gold: str) -> float:
+    """1.0 if the marker-line answer or fallback last number/letter in text equals gold.
+
+    Checks the last line matching ``####`` or ``final answer:``/``final answer -`` first,
+    then falls back to the last number (gold numeric) or last option letter (gold A-J) in text.
     Thousands separators are ignored. An option letter is an upper-case A-J standing alone,
     so "(C)" and "is C." count; the pronoun "I" ("I hope", "I'm") does not.
     Raises ValueError for a gold that is neither.
     """
     number = _as_number(gold)
     if number is not None:
-        found = _NUMBER.findall(re.sub(r"(?<=\d),(?=\d{3})", "", text))
-        return float(bool(found) and abs(float(found[-1]) - number) < 1e-6)
+        extracted = _extract_with_marker(text, _extract_number)
+        return float(extracted is not None and abs(extracted - number) < 1e-6)
     letter = gold.strip().upper()
     if len(letter) == 1 and letter in LETTERS:
-        found = _LETTER.findall(text)
-        return float(bool(found) and found[-1] == letter)
+        extracted = _extract_with_marker(text, _extract_letter)
+        return float(extracted == letter)
     raise ValueError(f"gold answer {gold!r} is neither a number nor an option letter A-J")
 
 
