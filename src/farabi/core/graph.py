@@ -16,7 +16,6 @@ from farabi.core.contracts import ExecContext, PlacementSpec, PrecisionSpec
 from farabi.core.registry import REGISTRY, PluginRegistry
 from farabi.core.state import CoreState
 from farabi.profiles import (
-    BYTES_PER_PARAM,
     HardwareProfile,
     MemoryEstimate,
     estimate_graph_memory,
@@ -355,97 +354,11 @@ def _validate_graph_static(
     return errors, labeled_nodes
 
 
-def _is_positive_int(value: Any) -> bool:
-    return isinstance(value, int) and not isinstance(value, bool) and value > 0
-
-
-def _infer_builtin_hints(node: NodeSpec) -> tuple[float, float] | None:
-    """Estimate (param_count, state_bytes_per_token) for built-in Phase 1 baseline plugins."""
-    key = (node.kind, node.plugin)
-    cfg = node.config
-    if key == ("encoder", "byte"):
-        vocab_size = cfg.get("vocab_size", 256)
-        d_model = cfg.get("d_model", 256)
-        max_seq_len = cfg.get("max_seq_len", 8192)
-        if not (
-            _is_positive_int(vocab_size)
-            and _is_positive_int(d_model)
-            and _is_positive_int(max_seq_len)
-        ):
-            raise ValueError(
-                f"invalid encoder/byte config for estimation: "
-                f"vocab_size={vocab_size!r}, d_model={d_model!r}, max_seq_len={max_seq_len!r}"
-            )
-        # Include the non-persistent sinusoidal pe buffer moved to CUDA at node precision.
-        return float(vocab_size * d_model + max_seq_len * d_model), 0.0
-
-    if key == ("mixer", "softmax_attn"):
-        d_model = cfg.get("d_model")
-        n_heads = cfg.get("n_heads")
-        n_kv_heads = cfg.get("n_kv_heads")
-        kv_heads = n_heads if n_kv_heads is None else n_kv_heads
-        bias = bool(cfg.get("bias", False))
-        if not (_is_positive_int(d_model) and _is_positive_int(n_heads) and _is_positive_int(kv_heads)):
-            raise ValueError(
-                f"invalid mixer/softmax_attn config for estimation: "
-                f"d_model={d_model!r}, n_heads={n_heads!r}, n_kv_heads={kv_heads!r}"
-            )
-        if d_model % n_heads != 0:
-            raise ValueError(f"d_model={d_model} must be divisible by n_heads={n_heads}")
-        if n_heads % kv_heads != 0:
-            raise ValueError(f"n_heads={n_heads} must be divisible by n_kv_heads={kv_heads}")
-        head_dim = d_model // n_heads
-        q_out = n_heads * head_dim
-        kv_out = kv_heads * head_dim
-        params = 2 * d_model + d_model * q_out + 2 * d_model * kv_out + q_out * d_model
-        if bias:
-            params += q_out + 2 * kv_out + d_model
-        prec = node.precision.strip() if isinstance(node.precision, str) else ""
-        elem_bytes = BYTES_PER_PARAM.get(prec, 0.0)
-        state_bpt = 2.0 * kv_heads * head_dim * elem_bytes
-        return float(params), state_bpt
-
-    if key == ("channel", "mlp"):
-        d_model = cfg.get("d_model")
-        expansion = cfg.get("expansion", 4)
-        activation = cfg.get("activation", "gelu")
-        if not (
-            _is_positive_int(d_model)
-            and _is_positive_int(expansion)
-            and activation in ("gelu", "swiglu")
-        ):
-            raise ValueError(
-                f"invalid channel/mlp config for estimation: "
-                f"d_model={d_model!r}, expansion={expansion!r}, activation={activation!r}"
-            )
-        hidden_dim = d_model * expansion
-        if activation == "gelu":
-            params = 2 * d_model + d_model * hidden_dim + hidden_dim + hidden_dim * d_model + d_model
-        else:
-            params = 2 * d_model + 3 * d_model * hidden_dim
-        return float(params), 0.0
-
-    if key == ("readout", "lm_head"):
-        d_model = cfg.get("d_model")
-        vocab_size = cfg.get("vocab_size")
-        if not (_is_positive_int(d_model) and _is_positive_int(vocab_size)):
-            raise ValueError(
-                f"invalid readout/lm_head config for estimation: "
-                f"d_model={d_model!r}, vocab_size={vocab_size!r}"
-            )
-        tied_from = cfg.get("tied_from")
-        if isinstance(tied_from, str) and tied_from.strip():
-            params = 2 * d_model
-        else:
-            params = 2 * d_model + vocab_size * d_model
-        return float(params), 0.0
-
-    return None
-
-
 def _build_estimator_nodes(
     labeled_nodes: list[tuple[str, NodeSpec]],
     registry: PluginRegistry = REGISTRY,
+    *,
+    target_context: int | None = None,
 ) -> tuple[dict[str, dict[str, Any]], list[str]]:
     estimator_nodes: dict[str, dict[str, Any]] = {}
     hint_errors: list[str] = []
@@ -470,18 +383,39 @@ def _build_estimator_nodes(
             isinstance(override, Mapping) and "state" in override
         )
         if not has_weight_hint or not has_state_hint:
-            try:
-                inferred = _infer_builtin_hints(node)
-            except ValueError as exc:
-                hint_errors.append(f"node {label!r}: {exc}")
-                estimator_nodes[label] = entry
-                continue
-            if inferred is not None:
-                inferred_params, inferred_state_bpt = inferred
+            estimator = registry.get_estimator(node.kind, node.plugin)
+            if estimator is not None:
+                prec = node.precision.strip() if isinstance(node.precision, str) else ""
+                try:
+                    hint = estimator(node.config, prec)
+                except ValueError as exc:
+                    hint_errors.append(f"node {label!r}: {exc}")
+                    estimator_nodes[label] = entry
+                    continue
                 if not has_weight_hint:
-                    entry["param_count"] = inferred_params
+                    entry["param_count"] = hint.param_count
                 if not has_state_hint:
-                    entry["state_bytes_per_token"] = inferred_state_bpt
+                    if hint.fixed_state_bytes > 0:
+                        if target_context is None and hint.state_bytes_per_token > 0:
+                            hint_errors.append(
+                                f"node {label!r}: target_context is required to combine "
+                                "fixed_state_bytes and state_bytes_per_token"
+                            )
+                            estimator_nodes[label] = entry
+                            continue
+                        combined_state = hint.fixed_state_bytes + (
+                            hint.state_bytes_per_token * (target_context or 0)
+                        )
+                        if isinstance(override, Mapping):
+                            est_dict = dict(override)
+                        elif override is not None:
+                            est_dict = {"weights": override}
+                        else:
+                            est_dict = {}
+                        est_dict["state"] = combined_state
+                        entry["estimated_bytes"] = est_dict
+                    else:
+                        entry["state_bytes_per_token"] = hint.state_bytes_per_token
             elif isinstance(node.placement, str) and node.placement.strip():
                 try:
                     is_cuda = normalize_placement(node.placement) == "cuda"
@@ -535,7 +469,9 @@ def validate_graph_with_estimate(
             f"target_context={profile.target_context}"
         )
 
-    estimator_nodes, hint_errors = _build_estimator_nodes(labeled_nodes, registry=registry)
+    estimator_nodes, hint_errors = _build_estimator_nodes(
+        labeled_nodes, registry=registry, target_context=profile.target_context
+    )
     errors.extend(hint_errors)
     if hint_errors:
         return errors, None
@@ -654,6 +590,7 @@ class ModularModel(nn.Module):
         self.memory = memory
         self.readouts = readouts
         self._mode = mode
+        self.last_aux_losses: dict[str, Tensor] = {}
 
     def forward(
         self,
@@ -712,6 +649,27 @@ class ModularModel(nn.Module):
 
         if active_state is not None and next_step is not None:
             active_state.step = next_step
+
+        aux_losses: dict[str, Tensor] = {}
+        for node_id, node in self.nodes.items():
+            aux = getattr(node, "last_aux_loss", None)
+            if isinstance(aux, Tensor):
+                aux_losses[f"nodes.{node_id}"] = aux
+                node.last_aux_loss = None
+        if self.memory is not None:
+            mem_aux = getattr(self.memory, "last_aux_loss", None)
+            if isinstance(mem_aux, Tensor):
+                aux_losses["memory"] = mem_aux
+                self.memory.last_aux_loss = None
+        sched_aux = getattr(self.depth_schedule, "last_aux_loss", None)
+        if isinstance(sched_aux, Tensor):
+            aux_losses["depth_schedule"] = sched_aux
+            self.depth_schedule.last_aux_loss = None
+        if active_state is not None:
+            for key, val in active_state.aux_losses.items():
+                if isinstance(val, Tensor):
+                    aux_losses[key] = val
+        self.last_aux_losses = aux_losses
 
         return outputs, active_state
 

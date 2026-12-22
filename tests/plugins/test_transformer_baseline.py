@@ -168,6 +168,20 @@ def test_byte_encoder_positions_match_incremental() -> None:
         enc(tokens[:, :1], 64, ExecContext(mode="decode", seq_len=1))
 
 
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"embed_scale": 0.0},
+        {"embed_scale": -1.0},
+        {"init_std": True},
+        {"embed_scale": False},
+    ],
+)
+def test_byte_encoder_rejects_invalid_scale_and_bool_args(kwargs: dict) -> None:
+    with pytest.raises(ValueError):
+        ByteEncoder(vocab_size=256, d_model=32, max_seq_len=64, **kwargs)
+
+
 def test_modular_model_initial_ce_loss_near_ln_vocab() -> None:
     from farabi.core.graph import build_model
     from farabi.micro.blocks import build_baseline_graph_spec

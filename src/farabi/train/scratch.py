@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import math
 from pathlib import Path
 import time
@@ -16,6 +16,7 @@ from farabi.cards.schema import CardNotPreRegistered, Result, load_card, record_
 from farabi.core.contracts import ExecContext
 from farabi.core.events import EventEmitter
 from farabi.core.graph import GraphSpec, ModularModel, build_model, validate_graph
+from farabi.eval.provenance import detect_kernel_backends
 from farabi.gpu.meter import VramMeter, tokens_per_second
 from farabi.gpu.profile import hardware_profile
 from farabi.gpu.queue import gpu_slot
@@ -43,6 +44,7 @@ class ScratchConfig:
     val_windows: int = 64
     log_every: int = 1
     mode: str = "train"
+    aux_loss_weight: float = 0.01
 
 
 @dataclass
@@ -59,6 +61,7 @@ class ScratchResult:
     idle_context_mib: float
     total_estimated_mib: float
     preflight: dict[str, Any]
+    kernel_backends: dict[str, str] = field(default_factory=dict)
 
 
 def _load_bytes(path: Path, seq_len: int, val_fraction: float) -> tuple[torch.Tensor, torch.Tensor]:
@@ -162,7 +165,18 @@ def _train_inner(
             x, y = _windows(train_data, starts, cfg.seq_len, device)
             outputs, _ = model(x, state=None, ctx=ctx)
             logits = outputs["logits"]
-            loss = F.cross_entropy(logits.reshape(-1, logits.size(-1)).float(), y.reshape(-1))
+            ce_loss = F.cross_entropy(logits.reshape(-1, logits.size(-1)).float(), y.reshape(-1))
+            aux_losses = getattr(model, "last_aux_losses", {})
+            if aux_losses:
+                aux_total = sum(
+                    (v.float() for v in aux_losses.values()),
+                    torch.zeros((), device=ce_loss.device, dtype=torch.float32),
+                )
+                loss = ce_loss + cfg.aux_loss_weight * aux_total
+                aux_loss_value = float(aux_total.item())
+            else:
+                loss = ce_loss
+                aux_loss_value = 0.0
             loss_value = float(loss.item())
             if not math.isfinite(loss_value):
                 raise FloatingPointError(f"loss is {loss_value} at step {steps + 1}")
@@ -177,6 +191,7 @@ def _train_inner(
                     {
                         "step": steps,
                         "loss": loss_value,
+                        "aux_loss": aux_loss_value,
                         "elapsed_monotonic_s": time.monotonic() - mono_start,
                     },
                 )
@@ -205,6 +220,7 @@ def _train_inner(
         idle_context_mib=idle_context_mib,
         total_estimated_mib=total_estimated_mib,
         preflight=preflight,
+        kernel_backends=detect_kernel_backends(),
     )
 
 
@@ -222,6 +238,15 @@ def train_graph_scratch(
         raise ValueError(f"log_every must be a positive int, got {cfg.log_every!r}")
     if cfg.mode != "train":
         raise ValueError(f"train_graph_scratch requires mode='train', got {cfg.mode!r}")
+    if (
+        isinstance(cfg.aux_loss_weight, bool)
+        or not isinstance(cfg.aux_loss_weight, (int, float))
+        or not math.isfinite(cfg.aux_loss_weight)
+        or cfg.aux_loss_weight < 0
+    ):
+        raise ValueError(
+            f"aux_loss_weight must be a finite non-negative number, got {cfg.aux_loss_weight!r}"
+        )
     device = torch.device(cfg.device)
     if device.type == "cuda" and cfg.max_minutes > MAX_GPU_MINUTES:
         raise ValueError(f"max_minutes {cfg.max_minutes} exceeds 6 h; needs owner approval")

@@ -16,7 +16,7 @@ from farabi.core.contracts import (
     Readout,
     SequenceMixer,
 )
-from farabi.core.registry import REGISTRY, PluginRegistry
+from farabi.core.registry import REGISTRY, NodeMemoryHint, PluginRegistry
 
 
 def test_registry_register_duplicate_fails_and_describe_is_json_safe() -> None:
@@ -81,3 +81,34 @@ def test_exec_context_and_protocols_exist() -> None:
 
     for proto in (Encoder, SequenceMixer, ChannelMixer, DepthSchedule, MemoryModule, Readout):
         assert hasattr(proto, "forward")
+
+
+def test_registry_stores_plugin_estimator_and_keeps_describe_json_safe() -> None:
+    reg = PluginRegistry()
+    meta = PluginMeta(
+        name="custom_ssm",
+        kind="mixer",
+        version="0.1.0",
+        state_scaling="O(1)",
+        supported_precisions=("fp32", "bf16"),
+    )
+
+    def _factory() -> str:
+        return "ssm"
+
+    def _estimator(cfg: dict, precision: str) -> NodeMemoryHint:
+        del cfg, precision
+        return NodeMemoryHint(param_count=1024, fixed_state_bytes=4096)
+
+    reg.register(meta, _factory, estimator=_estimator)
+
+    got_est = reg.get_estimator("mixer", "custom_ssm")
+    assert got_est is _estimator
+    hint = got_est({}, "bf16")
+    assert hint == NodeMemoryHint(param_count=1024, state_bytes_per_token=0.0, fixed_state_bytes=4096)
+    assert reg.get_estimator("mixer", "missing") is None
+
+    encoded = json.dumps(reg.describe())
+    decoded = json.loads(encoded)
+    assert len(decoded) == 1
+    assert decoded[0]["name"] == "custom_ssm"

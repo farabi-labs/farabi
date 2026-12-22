@@ -34,12 +34,24 @@ class ByteEncoder(nn.Module):
         if max_seq_len <= 0:
             raise ValueError(f"max_seq_len must be positive, got {max_seq_len}")
 
-        resolved_init_std = d_model**-0.5 if init_std is None else float(init_std)
-        resolved_embed_scale = math.sqrt(d_model) if embed_scale is None else float(embed_scale)
+        if init_std is None:
+            resolved_init_std = d_model**-0.5
+        elif isinstance(init_std, bool) or not isinstance(init_std, (int, float)):
+            raise ValueError(f"init_std must be a finite positive number, got {init_std!r}")
+        else:
+            resolved_init_std = float(init_std)
+
+        if embed_scale is None:
+            resolved_embed_scale = math.sqrt(d_model)
+        elif isinstance(embed_scale, bool) or not isinstance(embed_scale, (int, float)):
+            raise ValueError(f"embed_scale must be a finite positive number, got {embed_scale!r}")
+        else:
+            resolved_embed_scale = float(embed_scale)
+
         if not math.isfinite(resolved_init_std) or resolved_init_std <= 0:
             raise ValueError(f"init_std must be finite and positive, got {init_std!r}")
-        if not math.isfinite(resolved_embed_scale):
-            raise ValueError(f"embed_scale must be finite, got {embed_scale!r}")
+        if not math.isfinite(resolved_embed_scale) or resolved_embed_scale <= 0:
+            raise ValueError(f"embed_scale must be finite and positive, got {embed_scale!r}")
 
         self.vocab_size = vocab_size
         self.d_model = d_model

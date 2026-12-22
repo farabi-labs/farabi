@@ -60,3 +60,13 @@ def test_cli_graph_validate_accepts_baseline_and_rejects_fp8(tmp_path, capsys):
     assert bad_payload["valid"] is False
     assert bad_payload["errors"]
     assert "fp8" in json.dumps(bad_payload["errors"])
+
+
+def test_cli_plugins_list_outputs_builtin_plugins_json(capsys):
+    rc = main(["plugins", "list"])
+    assert rc == 0
+    plugins = json.loads(capsys.readouterr().out)
+    assert isinstance(plugins, list)
+    names = {entry["name"] for entry in plugins}
+    assert "softmax_attn" in names
+    assert "byte" in names

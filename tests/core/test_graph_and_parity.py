@@ -738,3 +738,119 @@ def test_micro_bridge_param_count_matches_microlm_and_uses_package_profile() -> 
     )
     model = build_model(spec, mode="eval", registry=_fresh_registry(), profile=profile)
     assert model.count_params()["distinct"] == count_params(lm_1) == count_params(lm_2)
+
+
+def test_custom_cuda_plugin_fixed_state_estimator_is_context_independent() -> None:
+    from farabi.core.graph import validate_graph_with_estimate
+    from farabi.core.registry import NodeMemoryHint
+
+    class _RecurrentMixer(torch.nn.Module):
+        def __init__(self, d_model: int = 32) -> None:
+            super().__init__()
+            self.proj = torch.nn.Linear(d_model, d_model)
+
+        def forward(self, x: torch.Tensor, state: object, ctx: ExecContext):
+            return self.proj(x), state
+
+    def _estimate(cfg: dict, precision: str) -> NodeMemoryHint:
+        del cfg, precision
+        return NodeMemoryHint(param_count=1024, fixed_state_bytes=1024 * 1024)
+
+    registry = _fresh_registry()
+    registry.register(
+        PluginMeta(
+            name="recurrent_fixed",
+            kind="mixer",
+            version="0.1.0",
+            state_scaling="O(1)",
+            supported_precisions=("bf16", "fp32"),
+        ),
+        _RecurrentMixer,
+        estimator=_estimate,
+    )
+
+    spec = _make_tiny_spec(precision="bf16", placement="cuda:0", tied=True)
+    spec.nodes["attn_0"] = NodeSpec(
+        plugin="recurrent_fixed",
+        kind="mixer",
+        config={"d_model": 64},
+        precision="bf16",
+        placement="cuda:0",
+    )
+    # Remove the KV-cache attention layer so total state comes solely from recurrent_fixed.
+    del spec.nodes["attn_1"]
+    spec.depth_schedule["steps"] = ["attn_0", "mlp_0", "mlp_1"]
+
+    profile_8k = HardwareProfile(
+        id="p-8k",
+        vram_total_mib=8192,
+        torch_usable_mib=8000,
+        idle_context_mib=550,
+        vram_budget_mib=7500,
+        ram_gb=16.0,
+        target_context=8192,
+        allow_cpu_offload=True,
+    )
+    profile_16k = HardwareProfile(
+        id="p-16k",
+        vram_total_mib=8192,
+        torch_usable_mib=8000,
+        idle_context_mib=550,
+        vram_budget_mib=7500,
+        ram_gb=16.0,
+        target_context=16384,
+        allow_cpu_offload=True,
+    )
+    spec.encoder.config["max_seq_len"] = 16384
+
+    errs_8k, est_8k = validate_graph_with_estimate(spec, profile_8k, registry=registry)
+    errs_16k, est_16k = validate_graph_with_estimate(spec, profile_16k, registry=registry)
+    assert errs_8k == []
+    assert errs_16k == []
+    assert est_8k is not None and est_16k is not None
+    assert est_8k.state_mib == pytest.approx(1.0)
+    assert est_16k.state_mib == pytest.approx(1.0)
+
+
+def test_modular_model_collects_and_clears_aux_losses() -> None:
+    torch.manual_seed(0)
+    registry = _fresh_registry()
+    profile = load_profile(PROFILE_8GB)
+    spec = _make_tiny_spec(precision="fp32", placement="cpu", tied=True)
+    model = build_model(spec, mode="train", registry=registry, profile=profile)
+    tokens = torch.randint(0, 64, (2, 4))
+
+    out, _ = model(tokens, state=None, ctx=ExecContext("train", seq_len=4))
+    assert "logits" in out
+    assert model.last_aux_losses == {}
+
+    class _AuxMixin(torch.nn.Module):
+        def __init__(self, inner: torch.nn.Module, emit: bool = True) -> None:
+            super().__init__()
+            self.inner = inner
+            self.emit = emit
+            self.last_aux_loss: torch.Tensor | None = None
+
+        def forward(self, x: torch.Tensor, state: object, ctx: ExecContext):
+            y, s = self.inner(x, state, ctx)
+            if self.emit:
+                self.last_aux_loss = y.float().pow(2).mean()
+            return y, s
+
+    wrapped = _AuxMixin(model.nodes["mlp_0"])
+    model.nodes["mlp_0"] = wrapped
+    model(tokens, state=None, ctx=ExecContext("train", seq_len=4))
+    assert "nodes.mlp_0" in model.last_aux_losses
+    assert model.last_aux_losses["nodes.mlp_0"].requires_grad
+    assert wrapped.last_aux_loss is None
+
+    # On the next forward when nothing emits aux_loss, last_aux_losses resets to empty.
+    wrapped.emit = False
+    model(tokens, state=None, ctx=ExecContext("train", seq_len=4))
+    assert model.last_aux_losses == {}
+
+    # Also collects from active_state.aux_losses in decode mode.
+    state = CoreState(aux_losses={"mem_aux": torch.tensor(0.5)})
+    model(tokens[:, :1], state=state, ctx=ExecContext("decode", seq_len=1))
+    assert "mem_aux" in model.last_aux_losses
+    assert model.last_aux_losses["mem_aux"].item() == pytest.approx(0.5)

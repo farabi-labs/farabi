@@ -2,18 +2,108 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Any
 
 from farabi.core.contracts import PluginMeta
-from farabi.core.registry import REGISTRY, PluginRegistry
+from farabi.core.registry import REGISTRY, NodeMemoryEstimator, NodeMemoryHint, PluginRegistry
 from farabi.plugins.channels.mlp import DenseMLP
 from farabi.plugins.depth.sequential import SequentialSchedule
 from farabi.plugins.encoders.byte import ByteEncoder
 from farabi.plugins.mixers.softmax_attn import SoftmaxAttention
 from farabi.plugins.readouts.lm_head import LMHead
+from farabi.profiles import BYTES_PER_PARAM
 
-_BUILTIN_PLUGINS: tuple[tuple[PluginMeta, Callable[..., Any]], ...] = (
+
+def _is_positive_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+def _estimate_byte(cfg: Mapping[str, Any], precision: str) -> NodeMemoryHint:
+    del precision
+    vocab_size = cfg.get("vocab_size", 256)
+    d_model = cfg.get("d_model", 256)
+    max_seq_len = cfg.get("max_seq_len", 8192)
+    if not (
+        _is_positive_int(vocab_size)
+        and _is_positive_int(d_model)
+        and _is_positive_int(max_seq_len)
+    ):
+        raise ValueError(
+            f"invalid encoder/byte config for estimation: "
+            f"vocab_size={vocab_size!r}, d_model={d_model!r}, max_seq_len={max_seq_len!r}"
+        )
+    # Include the non-persistent sinusoidal pe buffer moved to CUDA at node precision.
+    return NodeMemoryHint(param_count=float(vocab_size * d_model + max_seq_len * d_model))
+
+
+def _estimate_softmax_attn(cfg: Mapping[str, Any], precision: str) -> NodeMemoryHint:
+    d_model = cfg.get("d_model")
+    n_heads = cfg.get("n_heads")
+    n_kv_heads = cfg.get("n_kv_heads")
+    kv_heads = n_heads if n_kv_heads is None else n_kv_heads
+    bias = bool(cfg.get("bias", False))
+    if not (_is_positive_int(d_model) and _is_positive_int(n_heads) and _is_positive_int(kv_heads)):
+        raise ValueError(
+            f"invalid mixer/softmax_attn config for estimation: "
+            f"d_model={d_model!r}, n_heads={n_heads!r}, n_kv_heads={kv_heads!r}"
+        )
+    if d_model % n_heads != 0:
+        raise ValueError(f"d_model={d_model} must be divisible by n_heads={n_heads}")
+    if n_heads % kv_heads != 0:
+        raise ValueError(f"n_heads={n_heads} must be divisible by n_kv_heads={kv_heads}")
+    head_dim = d_model // n_heads
+    q_out = n_heads * head_dim
+    kv_out = kv_heads * head_dim
+    params = 2 * d_model + d_model * q_out + 2 * d_model * kv_out + q_out * d_model
+    if bias:
+        params += q_out + 2 * kv_out + d_model
+    prec = precision.strip() if isinstance(precision, str) else ""
+    elem_bytes = BYTES_PER_PARAM.get(prec, 0.0)
+    state_bpt = 2.0 * kv_heads * head_dim * elem_bytes
+    return NodeMemoryHint(param_count=float(params), state_bytes_per_token=state_bpt)
+
+
+def _estimate_mlp(cfg: Mapping[str, Any], precision: str) -> NodeMemoryHint:
+    del precision
+    d_model = cfg.get("d_model")
+    expansion = cfg.get("expansion", 4)
+    activation = cfg.get("activation", "gelu")
+    if not (
+        _is_positive_int(d_model)
+        and _is_positive_int(expansion)
+        and activation in ("gelu", "swiglu")
+    ):
+        raise ValueError(
+            f"invalid channel/mlp config for estimation: "
+            f"d_model={d_model!r}, expansion={expansion!r}, activation={activation!r}"
+        )
+    hidden_dim = d_model * expansion
+    if activation == "gelu":
+        params = 2 * d_model + d_model * hidden_dim + hidden_dim + hidden_dim * d_model + d_model
+    else:
+        params = 2 * d_model + 3 * d_model * hidden_dim
+    return NodeMemoryHint(param_count=float(params))
+
+
+def _estimate_lm_head(cfg: Mapping[str, Any], precision: str) -> NodeMemoryHint:
+    del precision
+    d_model = cfg.get("d_model")
+    vocab_size = cfg.get("vocab_size")
+    if not (_is_positive_int(d_model) and _is_positive_int(vocab_size)):
+        raise ValueError(
+            f"invalid readout/lm_head config for estimation: "
+            f"d_model={d_model!r}, vocab_size={vocab_size!r}"
+        )
+    tied_from = cfg.get("tied_from")
+    if isinstance(tied_from, str) and tied_from.strip():
+        params = 2 * d_model
+    else:
+        params = 2 * d_model + vocab_size * d_model
+    return NodeMemoryHint(param_count=float(params))
+
+
+_BUILTIN_PLUGINS: tuple[tuple[PluginMeta, Callable[..., Any], NodeMemoryEstimator | None], ...] = (
     (
         PluginMeta(
             name="byte",
@@ -25,6 +115,7 @@ _BUILTIN_PLUGINS: tuple[tuple[PluginMeta, Callable[..., Any]], ...] = (
             capabilities=("sinusoidal_pos", "incremental_step"),
         ),
         ByteEncoder,
+        _estimate_byte,
     ),
     (
         PluginMeta(
@@ -37,6 +128,7 @@ _BUILTIN_PLUGINS: tuple[tuple[PluginMeta, Callable[..., Any]], ...] = (
             capabilities=("causal", "gqa", "kv_cache"),
         ),
         SoftmaxAttention,
+        _estimate_softmax_attn,
     ),
     (
         PluginMeta(
@@ -49,6 +141,7 @@ _BUILTIN_PLUGINS: tuple[tuple[PluginMeta, Callable[..., Any]], ...] = (
             capabilities=("gelu", "swiglu", "residual"),
         ),
         DenseMLP,
+        _estimate_mlp,
     ),
     (
         PluginMeta(
@@ -61,6 +154,7 @@ _BUILTIN_PLUGINS: tuple[tuple[PluginMeta, Callable[..., Any]], ...] = (
             capabilities=("sequential", "per_node_state"),
         ),
         SequentialSchedule,
+        None,
     ),
     (
         PluginMeta(
@@ -73,17 +167,18 @@ _BUILTIN_PLUGINS: tuple[tuple[PluginMeta, Callable[..., Any]], ...] = (
             capabilities=("logits", "logits_to_keep", "tied_weight"),
         ),
         LMHead,
+        _estimate_lm_head,
     ),
 )
 
 
 def register_builtin_plugins(registry: PluginRegistry = REGISTRY) -> PluginRegistry:
     """Register all built-in baseline plugins idempotently on ``registry``."""
-    for meta, factory in _BUILTIN_PLUGINS:
+    for meta, factory, estimator in _BUILTIN_PLUGINS:
         try:
             registry.get(meta.kind, meta.name)
         except KeyError:
-            registry.register(meta, factory)
+            registry.register(meta, factory, estimator=estimator)
     return registry
 
 

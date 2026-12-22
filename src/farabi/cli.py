@@ -11,6 +11,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command")
     _add_eval(sub)
     _add_graph(sub)
+    _add_plugins(sub)
     _add_leaderboard(sub)
     from farabi.micro.train import register_cli
 
@@ -127,6 +128,23 @@ def _graph_validate(args) -> int:
     }
     print(json.dumps(payload, indent=2))
     return 0 if not errors else 1
+
+
+def _add_plugins(sub) -> None:
+    p = sub.add_parser("plugins", help="inspect registered core plugins")
+    plugins_sub = p.add_subparsers(dest="plugins_command", required=True)
+    pl = plugins_sub.add_parser("list", help="list registered plugins as JSON")
+    pl.set_defaults(func=_plugins_list)
+
+
+def _plugins_list(args) -> int:
+    del args
+    from farabi.core.registry import REGISTRY
+    from farabi.plugins import register_builtin_plugins
+
+    register_builtin_plugins()
+    print(json.dumps(REGISTRY.describe(), indent=2))
+    return 0
 
 
 def _add_leaderboard(sub) -> None:
