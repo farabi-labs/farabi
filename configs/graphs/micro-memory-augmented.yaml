@@ -1,0 +1,128 @@
+schema_version: 1
+id: micro-memory-augmented
+description: 4-layer causal GQA Transformer baseline augmented with O(1) slot_working_memory (16 slots, 4 heads) on 8 GB VRAM.
+license: MIT
+origin: scratch
+target_profile: 8gb-laptop
+
+encoder:
+  plugin: byte
+  kind: encoder
+  precision: bf16
+  placement: cuda:0
+  config:
+    vocab_size: 256
+    d_model: 128
+    max_seq_len: 8192
+
+nodes:
+  attn_0:
+    plugin: softmax_attn
+    kind: mixer
+    precision: bf16
+    placement: cuda:0
+    config:
+      d_model: 128
+      n_heads: 4
+      n_kv_heads: 2
+      bias: false
+  mlp_0:
+    plugin: mlp
+    kind: channel
+    precision: bf16
+    placement: cuda:0
+    config:
+      d_model: 128
+      expansion: 4
+      activation: gelu
+  attn_1:
+    plugin: softmax_attn
+    kind: mixer
+    precision: bf16
+    placement: cuda:0
+    config:
+      d_model: 128
+      n_heads: 4
+      n_kv_heads: 2
+      bias: false
+  mlp_1:
+    plugin: mlp
+    kind: channel
+    precision: bf16
+    placement: cuda:0
+    config:
+      d_model: 128
+      expansion: 4
+      activation: gelu
+  attn_2:
+    plugin: softmax_attn
+    kind: mixer
+    precision: bf16
+    placement: cuda:0
+    config:
+      d_model: 128
+      n_heads: 4
+      n_kv_heads: 2
+      bias: false
+  mlp_2:
+    plugin: mlp
+    kind: channel
+    precision: bf16
+    placement: cuda:0
+    config:
+      d_model: 128
+      expansion: 4
+      activation: gelu
+  attn_3:
+    plugin: softmax_attn
+    kind: mixer
+    precision: bf16
+    placement: cuda:0
+    config:
+      d_model: 128
+      n_heads: 4
+      n_kv_heads: 2
+      bias: false
+  mlp_3:
+    plugin: mlp
+    kind: channel
+    precision: bf16
+    placement: cuda:0
+    config:
+      d_model: 128
+      expansion: 4
+      activation: gelu
+
+depth_schedule:
+  plugin: sequential
+  steps:
+    - attn_0
+    - mlp_0
+    - attn_1
+    - mlp_1
+    - attn_2
+    - mlp_2
+    - attn_3
+    - mlp_3
+
+memory:
+  plugin: slot_working_memory
+  kind: memory
+  precision: bf16
+  placement: cuda:0
+  config:
+    d_model: 128
+    n_slots: 16
+    n_heads: 4
+    bias: false
+
+readouts:
+  lm_head:
+    plugin: lm_head
+    kind: readout
+    precision: bf16
+    placement: cuda:0
+    config:
+      d_model: 128
+      vocab_size: 256
+      tied_from: encoder.embed.weight

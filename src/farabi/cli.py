@@ -12,6 +12,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_eval(sub)
     _add_graph(sub)
     _add_plugins(sub)
+    _add_bench(sub)
     _add_leaderboard(sub)
     from farabi.micro.train import register_cli
 
@@ -144,6 +145,91 @@ def _plugins_list(args) -> int:
 
     register_builtin_plugins()
     print(json.dumps(REGISTRY.describe(), indent=2))
+    return 0
+
+
+def _add_bench(sub) -> None:
+    p = sub.add_parser("bench", help="run equal-budget architecture benchmarks")
+    bench_sub = p.add_subparsers(dest="bench_command", required=True)
+    ps = bench_sub.add_parser(
+        "scratch", help="train and compare multiple GraphSpec configs from scratch"
+    )
+    ps.add_argument(
+        "--graphs",
+        required=True,
+        help="comma-separated list of GraphSpec YAML paths",
+    )
+    ps.add_argument(
+        "--profile",
+        type=Path,
+        required=True,
+        help="path to HardwareProfile YAML file",
+    )
+    ps.add_argument(
+        "--data",
+        type=Path,
+        required=True,
+        help="corpus file read as raw bytes",
+    )
+    ps.add_argument("--steps", type=int, required=True, help="max training steps per graph")
+    ps.add_argument(
+        "--minutes", type=float, required=True, help="max monotonic minutes per graph"
+    )
+    ps.add_argument(
+        "--device",
+        choices=["cpu", "cuda"],
+        required=True,
+        help="execution device (cpu or cuda)",
+    )
+    ps.add_argument(
+        "--precision",
+        choices=["fp32", "bf16"],
+        default=None,
+        help="override precision uniformly across all nodes and align placement with --device",
+    )
+    ps.add_argument("--seq-len", type=int, default=128, help="sequence length (default: 128)")
+    ps.add_argument("--batch-size", type=int, default=16, help="batch size (default: 16)")
+    ps.add_argument("--seed", type=int, default=0, help="random seed (default: 0)")
+    ps.add_argument(
+        "--card-dir",
+        type=Path,
+        default=None,
+        help="optional directory containing <graph_id>/card.yaml pre-registered cards",
+    )
+    ps.add_argument(
+        "--out",
+        type=Path,
+        default=None,
+        help="optional path to write JSON comparison report",
+    )
+    ps.set_defaults(func=_bench_scratch)
+
+
+def _bench_scratch(args) -> int:
+    from farabi.bench.scratch_compare import compare_scratch_graphs
+    from farabi.profiles import load_profile
+
+    graph_paths = [Path(item.strip()) for item in args.graphs.split(",") if item.strip()]
+    if not graph_paths:
+        print("farabi bench scratch: --graphs must list at least one YAML path", file=sys.stderr)
+        return 2
+
+    profile = load_profile(args.profile)
+    rows = compare_scratch_graphs(
+        graph_paths,
+        profile=profile,
+        data_path=args.data,
+        max_steps=args.steps,
+        max_minutes=args.minutes,
+        seq_len=args.seq_len,
+        batch_size=args.batch_size,
+        seed=args.seed,
+        device=args.device,
+        precision=args.precision,
+        card_dir=args.card_dir,
+        out_path=args.out,
+    )
+    print(json.dumps(rows, indent=2))
     return 0
 
 
