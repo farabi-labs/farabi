@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+import math
 from typing import Any
 
 from farabi.core.contracts import PluginMeta
@@ -16,6 +17,19 @@ class NodeMemoryHint:
     param_count: float
     state_bytes_per_token: float = 0.0
     fixed_state_bytes: float = 0.0
+
+    def __post_init__(self) -> None:
+        for field_name in ("param_count", "state_bytes_per_token", "fixed_state_bytes"):
+            value = getattr(self, field_name)
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(value)
+                or value < 0
+            ):
+                raise ValueError(
+                    f"NodeMemoryHint.{field_name} must be a finite non-negative number, got {value!r}"
+                )
 
 
 NodeMemoryEstimator = Callable[[Mapping[str, Any], str], NodeMemoryHint]

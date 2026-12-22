@@ -225,3 +225,31 @@ def test_cli_bench_scratch_runs_end_to_end(tmp_path: Path, capsys: pytest.Captur
 
     assert out_path.exists()
     assert json.loads(out_path.read_text(encoding="utf-8")) == payload
+
+
+def test_compare_scratch_graphs_rejects_device_placement_mismatch_without_build_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import farabi.train.scratch as scratch_mod
+
+    data_path = _write_synthetic_bytes(tmp_path / "corpus.bin", n_bytes=2048)
+    profile = load_profile(PROFILE_8GB)
+
+    def _forbidden_build_model(*args: object, **kwargs: object) -> object:
+        raise AssertionError("build_model must not be called on device/placement mismatch")
+
+    monkeypatch.setattr(scratch_mod, "build_model", _forbidden_build_model)
+
+    with pytest.raises(ValueError, match=r"placement.*device|device.*placement"):
+        compare_scratch_graphs(
+            [GRAPHS_DIR / "micro-transformer-baseline.yaml"],
+            profile=profile,
+            data_path=data_path,
+            max_steps=1,
+            max_minutes=1.0,
+            seq_len=32,
+            batch_size=2,
+            seed=0,
+            device="cpu",
+            precision=None,
+        )

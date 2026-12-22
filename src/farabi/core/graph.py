@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 import copy
 from dataclasses import dataclass
+import math
 from pathlib import Path
 from typing import Any, Literal
 
@@ -354,11 +355,109 @@ def _validate_graph_static(
     return errors, labeled_nodes
 
 
+def _compute_depth_schedule_state_multipliers(spec: GraphSpec) -> dict[str, int]:
+    """Return per-node decode state multipliers for looping depth schedules."""
+    schedule = spec.depth_schedule
+    if not isinstance(schedule, Mapping):
+        return {}
+    sched_plugin = schedule.get("plugin")
+    if not isinstance(sched_plugin, str) or not sched_plugin.strip():
+        return {}
+    plugin = sched_plugin.strip()
+    steps = schedule.get("steps")
+    if isinstance(steps, (str, bytes)) or not isinstance(steps, Sequence):
+        return {}
+    raw_cfg = schedule.get("config")
+    sched_cfg = raw_cfg if isinstance(raw_cfg, Mapping) else {}
+
+    loop_factor: int | None = None
+    if plugin == "damped_loop" and sched_cfg.get("cache_policy", "per_loop") == "per_loop":
+        loops = sched_cfg.get("loops", 2)
+        if isinstance(loops, int) and not isinstance(loops, bool) and loops > 0:
+            loop_factor = loops
+    elif plugin == "adaptive_halt":
+        max_loops = sched_cfg.get("max_loops", 4)
+        if isinstance(max_loops, int) and not isinstance(max_loops, bool) and max_loops > 0:
+            loop_factor = max_loops
+
+    if loop_factor is None:
+        return {}
+
+    multipliers: dict[str, int] = {}
+    for node_id in spec.nodes:
+        count = steps.count(node_id)
+        if count > 0:
+            multipliers[f"nodes.{node_id}"] = loop_factor * count
+    return multipliers
+
+
+def _add_depth_schedule_estimator_entry(
+    spec: GraphSpec,
+    estimator_nodes: dict[str, dict[str, Any]],
+    hint_errors: list[str],
+    registry: PluginRegistry,
+    *,
+    target_context: int | None,
+) -> None:
+    """Include depth schedule plugin parameter/state hints placed on the encoder device."""
+    schedule = spec.depth_schedule
+    if not isinstance(schedule, Mapping):
+        return
+    sched_plugin = schedule.get("plugin")
+    sched_kind = schedule.get("kind", "depth")
+    if (
+        not isinstance(sched_plugin, str)
+        or not sched_plugin.strip()
+        or not isinstance(sched_kind, str)
+        or not sched_kind.strip()
+    ):
+        return
+    estimator = registry.get_estimator(sched_kind.strip(), sched_plugin.strip())
+    if estimator is None:
+        return
+    raw_cfg = schedule.get("config")
+    sched_cfg = raw_cfg if isinstance(raw_cfg, Mapping) else {}
+    enc_prec = spec.encoder.precision.strip() if isinstance(spec.encoder.precision, str) else ""
+    try:
+        hint = estimator(sched_cfg, enc_prec)
+    except ValueError as exc:
+        hint_errors.append(f"depth_schedule: {exc}")
+        return
+
+    if not (
+        hint.param_count > 0
+        or hint.fixed_state_bytes > 0
+        or hint.state_bytes_per_token > 0
+    ):
+        return
+
+    entry: dict[str, Any] = {
+        "precision": spec.encoder.precision,
+        "placement": spec.encoder.placement,
+        "param_count": hint.param_count,
+    }
+    if hint.fixed_state_bytes > 0:
+        if target_context is None and hint.state_bytes_per_token > 0:
+            hint_errors.append(
+                "depth_schedule: target_context is required to combine "
+                "fixed_state_bytes and state_bytes_per_token"
+            )
+            return
+        entry["estimated_bytes"] = {
+            "state": hint.fixed_state_bytes + hint.state_bytes_per_token * (target_context or 0)
+        }
+    elif hint.state_bytes_per_token > 0:
+        entry["state_bytes_per_token"] = hint.state_bytes_per_token
+
+    estimator_nodes["depth_schedule"] = entry
+
+
 def _build_estimator_nodes(
     labeled_nodes: list[tuple[str, NodeSpec]],
     registry: PluginRegistry = REGISTRY,
     *,
     target_context: int | None = None,
+    state_multipliers: Mapping[str, int] | None = None,
 ) -> tuple[dict[str, dict[str, Any]], list[str]]:
     estimator_nodes: dict[str, dict[str, Any]] = {}
     hint_errors: list[str] = []
@@ -435,6 +534,30 @@ def _build_estimator_nodes(
                                 "lacks state estimator hints"
                             )
 
+        multiplier = 1 if state_multipliers is None else state_multipliers.get(label, 1)
+        if multiplier > 1:
+            est_override = entry.get("estimated_bytes")
+            if isinstance(est_override, Mapping) and "state" in est_override:
+                raw_state = est_override["state"]
+                if (
+                    not isinstance(raw_state, bool)
+                    and isinstance(raw_state, (int, float))
+                    and math.isfinite(raw_state)
+                    and raw_state >= 0
+                ):
+                    est_copy = dict(est_override)
+                    est_copy["state"] = float(raw_state) * multiplier
+                    entry["estimated_bytes"] = est_copy
+            elif "state_bytes_per_token" in entry:
+                raw_spt = entry["state_bytes_per_token"]
+                if (
+                    not isinstance(raw_spt, bool)
+                    and isinstance(raw_spt, (int, float))
+                    and math.isfinite(raw_spt)
+                    and raw_spt >= 0
+                ):
+                    entry["state_bytes_per_token"] = float(raw_spt) * multiplier
+
         estimator_nodes[label] = entry
 
     return estimator_nodes, hint_errors
@@ -469,8 +592,19 @@ def validate_graph_with_estimate(
             f"target_context={profile.target_context}"
         )
 
+    state_multipliers = _compute_depth_schedule_state_multipliers(spec)
     estimator_nodes, hint_errors = _build_estimator_nodes(
-        labeled_nodes, registry=registry, target_context=profile.target_context
+        labeled_nodes,
+        registry=registry,
+        target_context=profile.target_context,
+        state_multipliers=state_multipliers,
+    )
+    _add_depth_schedule_estimator_entry(
+        spec,
+        estimator_nodes,
+        hint_errors,
+        registry,
+        target_context=profile.target_context,
     )
     errors.extend(hint_errors)
     if hint_errors:

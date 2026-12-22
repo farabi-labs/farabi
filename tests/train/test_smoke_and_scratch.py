@@ -224,6 +224,24 @@ def test_train_graph_scratch_emits_events_and_records_distinct_and_active_params
     assert "wall_seconds" in card.result.scores
     assert "monotonic_seconds" in card.result.scores
     assert card.result.hardware is not None
+    assert card.result.notes is not None
+    assert "kernel_backends" in card.result.notes
+    assert "causal_conv1d=" in card.result.notes
+    assert "flash_linear_attention=" in card.result.notes
+
+
+def test_check_device_placement_normalizes_cuda_index() -> None:
+    from farabi.train.scratch import _check_device_placement
+
+    cuda_spec = _make_cpu_spec(precision="bf16", placement="cuda:0")
+    # Bare "cuda" matches "cuda:0".
+    _check_device_placement(cuda_spec, "cuda")
+    _check_device_placement(cuda_spec, "cuda:0")
+
+    with pytest.raises(ValueError, match="cpu"):
+        _check_device_placement(cuda_spec, "cpu")
+    with pytest.raises(ValueError, match="cuda:1"):
+        _check_device_placement(cuda_spec, "cuda:1")
 
 
 def test_train_graph_scratch_rejects_invalid_graph_before_training(tmp_path):

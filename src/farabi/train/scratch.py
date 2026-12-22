@@ -15,7 +15,13 @@ import torch.nn.functional as F
 from farabi.cards.schema import CardNotPreRegistered, Result, load_card, record_result
 from farabi.core.contracts import ExecContext
 from farabi.core.events import EventEmitter
-from farabi.core.graph import GraphSpec, ModularModel, build_model, validate_graph
+from farabi.core.graph import (
+    GraphSpec,
+    ModularModel,
+    _iter_labeled_nodes,
+    build_model,
+    validate_graph,
+)
 from farabi.eval.provenance import detect_kernel_backends
 from farabi.gpu.meter import VramMeter, tokens_per_second
 from farabi.gpu.profile import hardware_profile
@@ -113,6 +119,27 @@ def _val_loss(
         return total / count
     finally:
         model.train(was_training)
+
+
+def _normalize_device_for_compare(device_str: str) -> torch.device:
+    device = torch.device(device_str)
+    if device.type == "cuda" and device.index is None:
+        return torch.device("cuda", 0)
+    return device
+
+
+def _check_device_placement(spec: GraphSpec, device_str: str) -> None:
+    target = _normalize_device_for_compare(device_str)
+    mismatches: list[str] = []
+    for label, node in _iter_labeled_nodes(spec):
+        placement = _normalize_device_for_compare(node.placement.strip())
+        if placement != target:
+            mismatches.append(f"{label}={node.placement!r}")
+    if mismatches:
+        raise ValueError(
+            f"GraphSpec node placement(s) do not match requested device {device_str!r}: "
+            + ", ".join(mismatches)
+        )
 
 
 def _check_card_preregistered(card_path: Path) -> None:
@@ -275,6 +302,7 @@ def train_graph_scratch(
         errors = validate_graph(spec, profile, mode=cfg.mode)
         if errors:
             raise ValueError("Invalid GraphSpec:\n- " + "\n- ".join(errors))
+        _check_device_placement(spec, cfg.device)
 
         if device.type == "cuda":
             with gpu_slot(f"graph:{spec.id}"):
@@ -327,6 +355,12 @@ def train_graph_scratch(
 
     if card_path is not None:
         on_gpu = device.type == "cuda"
+        backends_note = ", ".join(
+            f"{k}={v}" for k, v in sorted(result.kernel_backends.items())
+        )
+        notes = "verdict not judged by train_graph_scratch; compare val_loss with the baseline card at equal budget"
+        if backends_note:
+            notes = f"{notes}; kernel_backends: {backends_note}"
         record_result(
             card_path,
             Result(
@@ -345,7 +379,7 @@ def train_graph_scratch(
                     result.steps * cfg.batch_size * cfg.seq_len, result.monotonic_seconds
                 ),
                 gpu_hours=result.monotonic_seconds / 3600.0 if on_gpu else 0.0,
-                notes="verdict not judged by train_graph_scratch; compare val_loss with the baseline card at equal budget",
+                notes=notes,
                 verified_by=None,
                 hardware=hardware_profile(),
             ),

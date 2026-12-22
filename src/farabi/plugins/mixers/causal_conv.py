@@ -73,11 +73,31 @@ class CausalConv1dMixer(nn.Module):
             raise ValueError("CausalConv1dMixer only supports causal=True")
 
         bsz = x.size(0)
+        pad_len = self.kernel_size - 1
+        if x.size(1) == 0:
+            if pad_len == 0:
+                if state is not None:
+                    raise ValueError(
+                        f"Expected state=None when kernel_size=1, got shape {tuple(state.shape)}"
+                    )
+                return x, None
+            if state is not None:
+                expected = (bsz, self.inner_dim, pad_len)
+                if tuple(state.shape) != expected:
+                    raise ValueError(
+                        f"Expected conv state shape {expected}, got {tuple(state.shape)}"
+                    )
+                return x, state.contiguous()
+            if ctx.mode == "decode":
+                return x, torch.zeros(
+                    (bsz, self.inner_dim, pad_len), dtype=x.dtype, device=x.device
+                )
+            return x, None
+
         h = self.norm(x)
         value, gate = self.in_proj(h).chunk(2, dim=-1)
         value_t = value.transpose(1, 2)
 
-        pad_len = self.kernel_size - 1
         next_state: Tensor | None
         if pad_len == 0:
             if state is not None:

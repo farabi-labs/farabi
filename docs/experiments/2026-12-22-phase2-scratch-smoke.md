@@ -31,7 +31,7 @@
 | `phase2-scratch-moe` | `micro-moe-sparse` | `D` | 1,020,160 | 1,052,928 | 2.650272 | 100 | 174.0 | 118,289.3 | 1.731348 | 1.731349 | `causal_conv1d=torch-fallback`, `flash_linear_attention=torch-fallback` |
 | `phase2-scratch-memory` | `micro-memory-augmented` | `A` | 908,544 | 941,312 | 2.508440 | 100 | 276.0 | 18,318.1 | 11.180204 | 11.180206 | `causal_conv1d=torch-fallback`, `flash_linear_attention=torch-fallback` |
 
-Total measured `monotonic_seconds` across all 5 graphs: `39.735267` s (`0.01104` GPU-hours).
+Total measured `monotonic_seconds` across all 5 graphs: `39.735266` s (`0.01104` GPU-hours).
 
 ## Acceptance Checks
 

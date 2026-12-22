@@ -513,3 +513,83 @@ def test_registry_and_estimators_exact() -> None:
         ah_est({"d_model": 0}, "fp32")
     with pytest.raises(ValueError):
         hh_est({"d_model": -4}, "fp32")
+
+
+def test_validate_graph_scales_loop_state_and_includes_depth_schedule_weights() -> None:
+    from pathlib import Path
+
+    from farabi.core.graph import load_graph_spec, validate_graph_with_estimate
+    from farabi.profiles import load_profile
+    from farabi.profiles.estimate import MIB
+
+    repo_root = Path(__file__).resolve().parents[2]
+    profile_8gb = load_profile(repo_root / "profiles" / "8gb-laptop.yaml")
+    local = PluginRegistry()
+    register_builtin_plugins(local)
+
+    # Shipped micro-looped-transformer: 2 attn nodes * 2 loops * 2.0 MiB = 8.0 MiB.
+    looped_spec = load_graph_spec(repo_root / "configs" / "graphs" / "micro-looped-transformer.yaml")
+    errors, est_looped = validate_graph_with_estimate(
+        looped_spec, profile_8gb, mode="eval", registry=local
+    )
+    assert errors == []
+    assert est_looped is not None
+    assert est_looped.state_mib == pytest.approx(8.0)
+
+    # damped_loop with cache_policy "first" or "last" keeps 1x state.
+    for policy in ("first", "last"):
+        spec_1x = _make_loop_graph(
+            d_model=32,
+            n_heads=4,
+            n_kv_heads=2,
+            steps=["attn_0", "mlp_0"],
+            schedule_plugin="damped_loop",
+            schedule_config={"loops": 3, "damping": 0.5, "cache_policy": policy},
+            precision="bf16",
+            placement="cuda:0",
+        )
+        spec_1x.encoder.config["max_seq_len"] = profile_8gb.target_context
+        # attn_0: 2 * n_kv_heads(2) * head_dim(8) * 2 bytes = 64 bytes/tok
+        expected_1x_state_mib = (64 * profile_8gb.target_context) / MIB
+        errs, est = validate_graph_with_estimate(
+            spec_1x, profile_8gb, mode="eval", registry=local
+        )
+        assert errs == []
+        assert est is not None
+        assert est.state_mib == pytest.approx(expected_1x_state_mib)
+
+    # adaptive_halt max_loops=3 reports 3x state AND includes halt_gate (d_model + 1) params.
+    spec_ah = _make_loop_graph(
+        d_model=32,
+        n_heads=4,
+        n_kv_heads=2,
+        steps=["attn_0", "mlp_0"],
+        schedule_plugin="adaptive_halt",
+        schedule_config={"d_model": 32, "max_loops": 3},
+        precision="bf16",
+        placement="cuda:0",
+    )
+    spec_ah.encoder.config["max_seq_len"] = profile_8gb.target_context
+    spec_seq = _make_loop_graph(
+        d_model=32,
+        n_heads=4,
+        n_kv_heads=2,
+        steps=["attn_0", "mlp_0"],
+        schedule_plugin="sequential",
+        schedule_config={},
+        precision="bf16",
+        placement="cuda:0",
+    )
+    spec_seq.encoder.config["max_seq_len"] = profile_8gb.target_context
+    errs_seq, est_seq = validate_graph_with_estimate(
+        spec_seq, profile_8gb, mode="eval", registry=local
+    )
+    errs_ah, est_ah = validate_graph_with_estimate(
+        spec_ah, profile_8gb, mode="eval", registry=local
+    )
+    assert errs_seq == [] and errs_ah == []
+    assert est_seq is not None and est_ah is not None
+    assert est_ah.state_mib == pytest.approx(3.0 * est_seq.state_mib)
+    expected_gate_bytes_mib = ((32 + 1) * 2.0) / MIB
+    assert est_ah.weights_mib == pytest.approx(est_seq.weights_mib + expected_gate_bytes_mib)
+    assert "depth_schedule" in est_ah.breakdown

@@ -357,6 +357,52 @@ def test_non_attn_mixers_registry_metadata_core_state_and_errors() -> None:
         attn(x, None, ExecContext(mode="eval", seq_len=10, causal=False))
 
 
+def test_causal_conv_empty_seq_and_bad_state_shape() -> None:
+    mixer = CausalConv1dMixer(d_model=32, kernel_size=4, expansion=2, bias=True)
+    mixer.eval()
+    x_empty = torch.randn(2, 0, 32)
+
+    # train/eval with state=None returns (x, None) without running conv.
+    out_train, st_train = mixer(x_empty, None, ExecContext(mode="train", seq_len=0, causal=True))
+    assert out_train.shape == (2, 0, 32)
+    assert st_train is None
+
+    out_eval, st_eval = mixer(x_empty, None, ExecContext(mode="eval", seq_len=0, causal=True))
+    assert out_eval.shape == (2, 0, 32)
+    assert st_eval is None
+
+    # decode with state=None returns a zero ring buffer of shape (B, inner_dim, kernel_size - 1).
+    out_dec_init, st_dec_init = mixer(
+        x_empty, None, ExecContext(mode="decode", seq_len=0, causal=True)
+    )
+    assert out_dec_init.shape == (2, 0, 32)
+    assert st_dec_init is not None
+    assert st_dec_init.shape == (2, 64, 3)
+    assert st_dec_init.dtype == x_empty.dtype
+    assert torch.count_nonzero(st_dec_init).item() == 0
+
+    # decode with valid state preserves state unchanged.
+    init_state = torch.randn(2, 64, 3)
+    out_dec, st_dec = mixer(x_empty, init_state, ExecContext(mode="decode", seq_len=0, causal=True))
+    assert out_dec.shape == (2, 0, 32)
+    assert st_dec is not None
+    assert torch.equal(st_dec, init_state)
+
+    # decode with invalid state shape raises ValueError.
+    with pytest.raises(ValueError, match="state shape"):
+        mixer(x_empty, torch.zeros(2, 64, 2), ExecContext(mode="decode", seq_len=0, causal=True))
+    with pytest.raises(ValueError, match="state shape"):
+        mixer(x_empty, torch.zeros(1, 64, 3), ExecContext(mode="decode", seq_len=0, causal=True))
+
+    # kernel_size=1 returns None when state is None and rejects non-None state.
+    mixer_k1 = CausalConv1dMixer(d_model=32, kernel_size=1, expansion=2, bias=False)
+    out_k1, st_k1 = mixer_k1(x_empty, None, ExecContext(mode="decode", seq_len=0, causal=True))
+    assert out_k1.shape == (2, 0, 32)
+    assert st_k1 is None
+    with pytest.raises(ValueError, match="kernel_size=1"):
+        mixer_k1(x_empty, torch.zeros(2, 64, 0), ExecContext(mode="decode", seq_len=0, causal=True))
+
+
 def test_gated_deltanet_full_vs_incremental_parity() -> None:
     torch.manual_seed(10)
     mixer = GatedDeltaNetMixer(d_model=64, n_heads=4, bias=False)
