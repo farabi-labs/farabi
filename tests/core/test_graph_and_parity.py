@@ -465,6 +465,11 @@ def test_validate_graph_rejects_encoder_max_seq_len_below_target_context() -> No
     errors, _ = validate_graph_with_estimate(spec, profile_16gb, mode="eval", registry=registry)
     assert any("max_seq_len" in e and "target_context" in e for e in errors)
 
+    # Omitted max_seq_len defaults to 8192 for encoder/byte and must still fail 16384 target_context.
+    spec.encoder.config.pop("max_seq_len")
+    errors_default, _ = validate_graph_with_estimate(spec, profile_16gb, mode="eval", registry=registry)
+    assert any("max_seq_len" in e and "target_context" in e for e in errors_default)
+
 
 def test_unhinted_large_cuda_graph_fails_vram_budget() -> None:
     from farabi.core.graph import validate_graph_with_estimate

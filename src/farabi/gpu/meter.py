@@ -7,11 +7,27 @@ import torch
 
 
 def _selected_gpu_uuid() -> str | None:
-    """UUID of the active CUDA device, honoring CUDA_VISIBLE_DEVICES when possible."""
+    """UUID of the active CUDA device, honoring CUDA_VISIBLE_DEVICES when set."""
+    if torch.cuda.is_initialized():
+        try:
+            props = torch.cuda.get_device_properties(torch.cuda.current_device())
+            raw_uuid = getattr(props, "uuid", None)
+            if raw_uuid is not None:
+                text = str(raw_uuid).strip()
+                return text if text.startswith("GPU-") else f"GPU-{text}"
+        except RuntimeError:
+            pass
+    visible = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
+    if visible:
+        first = visible.split(",", 1)[0].strip()
+        if first.startswith("GPU-"):
+            return first
+        selector = first
+    else:
+        selector = "0"
     try:
-        idx = torch.cuda.current_device() if torch.cuda.is_initialized() else 0
         proc = subprocess.run(
-            ["nvidia-smi", f"--id={idx}", "--query-gpu=uuid", "--format=csv,noheader"],
+            ["nvidia-smi", f"--id={selector}", "--query-gpu=uuid", "--format=csv,noheader"],
             capture_output=True,
             text=True,
             timeout=5,

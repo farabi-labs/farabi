@@ -47,6 +47,26 @@ def test_sample_process_overhead_subtracts_reserved_and_ignores_other_pids(monke
     assert (mib_empty, source_empty) == (0.0, "unavailable")
 
 
+def test_selected_gpu_uuid_respects_cuda_visible_devices(monkeypatch):
+    import subprocess
+    from farabi.gpu import meter as meter_mod
+
+    monkeypatch.setattr(meter_mod.torch.cuda, "is_initialized", lambda: False)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "GPU-CUSTOM-123,GPU-OTHER")
+    assert meter_mod._selected_gpu_uuid() == "GPU-CUSTOM-123"
+
+    seen_cmds = []
+
+    def fake_run(cmd, **kwargs):
+        seen_cmds.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, stdout="GPU-PHYS-1\n", stderr="")
+
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "1")
+    monkeypatch.setattr(meter_mod.subprocess, "run", fake_run)
+    assert meter_mod._selected_gpu_uuid() == "GPU-PHYS-1"
+    assert "--id=1" in seen_cmds[-1]
+
+
 @pytest.mark.gpu
 def test_vram_meter_measures_peak_of_an_allocation():
     with VramMeter() as m:

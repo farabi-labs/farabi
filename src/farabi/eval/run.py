@@ -100,6 +100,15 @@ def _serialize_calls(calls) -> list[dict]:
     return [{"name": c.name, "arguments": c.arguments} for c in calls]
 
 
+def _card_has_protected_result(card_path: Path) -> bool:
+    existing = load_card(card_path).result
+    return (
+        existing is not None
+        and existing.status in ("measured", "win", "tie", "loss")
+        and any(not k.startswith("screen/") for k in existing.scores)
+    )
+
+
 def _run_suite(
     suite: str, gen: _RecordingGen, items, norm_mode: str
 ) -> tuple[list[float], list[dict], dict[str, float]]:
@@ -252,7 +261,9 @@ def run_eval(
                     transcripts[suite] = suite_transcripts
                     sub_metrics.update(suite_subs)
             except Exception as e:  # e.g. CUDA out of memory at long context: leave a record, then fail loudly
-                if card_path is not None:
+                if card_path is not None and not (
+                    run_kind == "screen" and _card_has_protected_result(card_path)
+                ):
                     hours = (time.monotonic() - mono_start) / 3600
                     record_result(card_path, Result(
                         "failed", {}, None, None, hours, f"{gen.name}: {type(e).__name__}: {e}", None,
@@ -290,7 +301,13 @@ def run_eval(
             monotonic_seconds=monotonic_seconds,
         )
         if card_path is not None:
-            record_result(card_path, Result("failed", {}, meter.peak_mib, None, gpu_hours, failure, None, hardware_profile()))
+            if run_kind == "screen" and _card_has_protected_result(card_path):
+                report.notes = (
+                    (report.notes + "; " if report.notes else "")
+                    + "screen run did not overwrite existing full result on card"
+                )
+            else:
+                record_result(card_path, Result("failed", {}, meter.peak_mib, None, gpu_hours, failure, None, hardware_profile()))
         return report
     report = EvalReport(
         scores,
@@ -306,16 +323,10 @@ def run_eval(
         monotonic_seconds=monotonic_seconds,
     )
     if card_path is not None:
-        existing = load_card(card_path).result
-        has_full_result = (
-            existing is not None
-            and existing.status == "measured"
-            and any(not k.startswith("screen/") for k in existing.scores)
-        )
-        if run_kind == "screen" and has_full_result:
+        if run_kind == "screen" and _card_has_protected_result(card_path):
             report.notes = (
                 (report.notes + "; " if report.notes else "")
-                + "screen run did not overwrite existing full measured result on card"
+                + "screen run did not overwrite existing full result on card"
             )
         else:
             prefix = "screen/" if run_kind == "screen" else ""

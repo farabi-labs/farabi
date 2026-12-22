@@ -159,6 +159,24 @@ def test_screen_run_uses_screen_keys_and_never_overwrites_full_result(tmp_path, 
     assert "dev/toolcall" not in screen_result.scores
     assert screen_result.notes.startswith("[screen] ")
 
+    # A failing or crashing screen run must not overwrite an existing full measured result.
+    import pytest
+    from farabi.eval.types import ModelLoadError
+
+    def _fail_load():
+        raise ModelLoadError("OOM on screen load")
+
+    fail_report = run_eval(_fail_load, ["toolcall"], "dev", False, card, TINY, limit=1)
+    assert fail_report.status == "failed"
+    assert "did not overwrite" in fail_report.notes
+    assert load_card(card).result.status == "measured"
+    assert load_card(card).result.scores == full_result.scores
+
+    with pytest.raises(IndexError):
+        run_eval(lambda: FakeGenerator([]), ["toolcall"], "dev", False, card, TINY, limit=1)
+    assert load_card(card).result.status == "measured"
+    assert load_card(card).result.scores == full_result.scores
+
 
 def test_run_eval_empty_string_parser_mode_is_rejected(tmp_path, monkeypatch):
     import pytest

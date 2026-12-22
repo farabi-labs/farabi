@@ -522,6 +522,8 @@ def validate_graph_with_estimate(
     )
 
     max_seq_len = spec.encoder.config.get("max_seq_len")
+    if max_seq_len is None and (spec.encoder.kind, spec.encoder.plugin) == ("encoder", "byte"):
+        max_seq_len = 8192
     if (
         isinstance(max_seq_len, int)
         and not isinstance(max_seq_len, bool)
