@@ -371,14 +371,19 @@ def _compute_depth_schedule_state_multipliers(spec: GraphSpec) -> dict[str, int]
     sched_cfg = raw_cfg if isinstance(raw_cfg, Mapping) else {}
 
     loop_factor: int | None = None
-    if plugin == "damped_loop" and sched_cfg.get("cache_policy", "per_loop") == "per_loop":
-        loops = sched_cfg.get("loops", 2)
-        if isinstance(loops, int) and not isinstance(loops, bool) and loops > 0:
-            loop_factor = loops
+    if plugin == "damped_loop":
+        if sched_cfg.get("cache_policy", "per_loop") == "per_loop":
+            loops = sched_cfg.get("loops", 2)
+            if isinstance(loops, int) and not isinstance(loops, bool) and loops > 0:
+                loop_factor = loops
+        elif sched_cfg.get("cache_policy") in ("first", "last"):
+            loop_factor = 1
     elif plugin == "adaptive_halt":
         max_loops = sched_cfg.get("max_loops", 4)
         if isinstance(max_loops, int) and not isinstance(max_loops, bool) and max_loops > 0:
             loop_factor = max_loops
+    elif plugin == "sequential":
+        loop_factor = 1
 
     if loop_factor is None:
         return {}

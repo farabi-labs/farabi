@@ -593,3 +593,29 @@ def test_validate_graph_scales_loop_state_and_includes_depth_schedule_weights() 
     expected_gate_bytes_mib = ((32 + 1) * 2.0) / MIB
     assert est_ah.weights_mib == pytest.approx(est_seq.weights_mib + expected_gate_bytes_mib)
     assert "depth_schedule" in est_ah.breakdown
+
+    # Repeated node IDs in steps allocate separate step{idx}:{node_id} slots even for
+    # damped_loop cache_policy in ("first", "last") and sequential schedules.
+    expected_1x_state_mib = (64 * profile_8gb.target_context) / MIB
+    for sched_plugin, sched_cfg in (
+        ("damped_loop", {"loops": 3, "damping": 0.5, "cache_policy": "first"}),
+        ("damped_loop", {"loops": 3, "damping": 0.5, "cache_policy": "last"}),
+        ("sequential", {}),
+    ):
+        spec_rep = _make_loop_graph(
+            d_model=32,
+            n_heads=4,
+            n_kv_heads=2,
+            steps=["attn_0", "mlp_0", "attn_0", "mlp_0"],
+            schedule_plugin=sched_plugin,
+            schedule_config=sched_cfg,
+            precision="bf16",
+            placement="cuda:0",
+        )
+        spec_rep.encoder.config["max_seq_len"] = profile_8gb.target_context
+        errs_rep, est_rep = validate_graph_with_estimate(
+            spec_rep, profile_8gb, mode="eval", registry=local
+        )
+        assert errs_rep == []
+        assert est_rep is not None
+        assert est_rep.state_mib == pytest.approx(2.0 * expected_1x_state_mib)
