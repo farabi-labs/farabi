@@ -9,17 +9,25 @@ data_dir holds one file per suite:
 
 import json
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from statistics import fmean
 from typing import Callable, Literal
 
 from farabi.cards.schema import Result, load_card, record_result
-from farabi.eval.reasoning import load_reasoning, run_reasoning
+from farabi.eval.formats import PARSER_MODES
+from farabi.eval.provenance import build_provenance
+from farabi.eval.reasoning import EXTRACTOR_VERSION, load_reasoning, run_reasoning
 from farabi.eval.sandbox.loop import run_task
 from farabi.eval.sandbox.tasks import HELDOUT_FROM_SEED, generate_tasks
-from farabi.eval.toolcall import SPLITS, load_items, run_toolcall
+from farabi.eval.toolcall import (
+    NORM_MODES,
+    SPLITS,
+    load_items,
+    run_toolcall,
+    split_toolcall_submetrics,
+)
 from farabi.eval.types import GenResult, Generator, ModelLoadError
 from farabi.gpu.profile import hardware_profile
 from farabi.gpu.meter import VramMeter, tokens_per_second
@@ -43,18 +51,34 @@ class EvalReport:
     gpu_hours: float
     status: Literal["ok", "failed"]
     notes: str = ""  # the failure reason when status is "failed"
+    sub_metrics: dict[str, float] = field(default_factory=dict)
+    transcripts: dict[str, list[dict]] = field(default_factory=dict)
+    provenance: dict = field(default_factory=dict)
+    wall_seconds: float = 0.0
+    monotonic_seconds: float = 0.0
 
 
-class _Counted:
-    """Passes generate() through and adds up tokens and generation seconds."""
+class _RecordingGen:
+    """Passes generate() through, adding up totals and capturing per-call records."""
 
     def __init__(self, gen: Generator) -> None:
-        self.gen, self.name, self.n_tokens, self.seconds = gen, gen.name, 0, 0.0
+        self.gen = gen
+        self.name = gen.name
+        self.n_tokens = 0
+        self.seconds = 0.0
+        self.records: list[dict] = []
 
     def generate(self, messages, tools, max_new_tokens, seed) -> GenResult:
         r = self.gen.generate(messages, tools, max_new_tokens, seed)
         self.n_tokens += r.n_tokens
         self.seconds += r.seconds
+        self.records.append({
+            "raw_text": r.text,
+            "parsed_calls": r.tool_calls,
+            "malformed": r.malformed,
+            "n_tokens": r.n_tokens,
+            "seconds": r.seconds,
+        })
         return r
 
 
@@ -72,12 +96,96 @@ def _load_suite(suite: str, split: str, data_dir: Path):
     return items
 
 
-def _run_suite(suite: str, gen: Generator, items) -> list[float]:
+def _serialize_calls(calls) -> list[dict]:
+    return [{"name": c.name, "arguments": c.arguments} for c in calls]
+
+
+def _card_has_protected_result(card_path: Path) -> bool:
+    existing = load_card(card_path).result
+    return (
+        existing is not None
+        and existing.status in ("measured", "win", "tie", "loss")
+        and any(not k.startswith("screen/") for k in existing.scores)
+    )
+
+
+def _run_suite(
+    suite: str, gen: _RecordingGen, items, norm_mode: str
+) -> tuple[list[float], list[dict], dict[str, float]]:
     if suite == "toolcall":
-        return run_toolcall(gen, items, seed=0)
+        before = len(gen.records)
+        scores = run_toolcall(gen, items, seed=0, norm_mode=norm_mode)
+        calls = gen.records[before:]
+        transcripts = [
+            {
+                "suite": "toolcall",
+                "id": item["id"],
+                "raw_text": call["raw_text"],
+                "parsed_calls": _serialize_calls(call["parsed_calls"]),
+                "malformed": call["malformed"],
+                "n_tokens": call["n_tokens"],
+                "seconds": call["seconds"],
+                "score": score,
+            }
+            for item, call, score in zip(items, calls, scores)
+        ]
+        return scores, transcripts, split_toolcall_submetrics(items, scores)
     if suite == "reasoning":
-        return run_reasoning(gen, items, seed=0)
-    return [float(run_task(gen, task, seed).success) for task, seed in items]
+        before = len(gen.records)
+        scores = run_reasoning(gen, items, seed=0)
+        calls = gen.records[before:]
+        transcripts = [
+            {
+                "suite": "reasoning",
+                "id": item["id"],
+                "raw_text": call["raw_text"],
+                "parsed_calls": _serialize_calls(call["parsed_calls"]),
+                "malformed": call["malformed"],
+                "n_tokens": call["n_tokens"],
+                "seconds": call["seconds"],
+                "score": score,
+            }
+            for item, call, score in zip(items, calls, scores)
+        ]
+        return scores, transcripts, {}
+    scores = []
+    transcripts = []
+    for task, seed in items:
+        before = len(gen.records)
+        task_run = run_task(gen, task, seed)
+        score = float(task_run.success)
+        calls = gen.records[before:]
+        scores.append(score)
+        turns = []
+        for idx, c in enumerate(calls):
+            tool_results = (
+                task_run.turn_events[idx]["tool_results"]
+                if idx < len(task_run.turn_events)
+                else []
+            )
+            turns.append({
+                "raw_text": c["raw_text"],
+                "parsed_calls": _serialize_calls(c["parsed_calls"]),
+                "tool_results": tool_results,
+                "malformed": c["malformed"],
+                "n_tokens": c["n_tokens"],
+                "seconds": c["seconds"],
+            })
+        all_calls = [pc for t in turns for pc in t["parsed_calls"]]
+        tool_errors = [tr for t in turns for tr in t["tool_results"] if tr.get("is_error")]
+        transcripts.append({
+            "suite": "sandbox",
+            "id": f"{task.id}:seed={seed}",
+            "raw_text": calls[-1]["raw_text"] if calls else "",
+            "parsed_calls": all_calls,
+            "tool_errors": tool_errors,
+            "turns": turns,
+            "malformed": any(c["malformed"] for c in calls) or task_run.malformed_calls > 0,
+            "n_tokens": sum(c["n_tokens"] for c in calls),
+            "seconds": sum(c["seconds"] for c in calls),
+            "score": score,
+        })
+    return scores, transcripts, {}
 
 
 def run_eval(
@@ -88,6 +196,8 @@ def run_eval(
     card_path: Path | None,
     data_dir: Path,
     limit: int | None = None,
+    parser_mode: str | None = None,
+    norm_mode: str = "bfcl-loose",
 ) -> EvalReport:
     """Score one model on the suites. A held-out split needs final=True and is logged.
 
@@ -99,18 +209,52 @@ def run_eval(
         raise ValueError(f"unknown suites {unknown}; choose from {SUITES}")
     if split not in SPLITS:
         raise ValueError(f"unknown split {split!r}; expected one of {SPLITS}")
+    if parser_mode is not None and parser_mode not in PARSER_MODES:
+        raise ValueError(f"unknown parser_mode {parser_mode!r}; expected one of {PARSER_MODES}")
+    if norm_mode not in NORM_MODES:
+        raise ValueError(f"unknown norm_mode {norm_mode!r}; expected one of {NORM_MODES}")
     if split == "heldout" and not final:
         raise HeldOutRefused("the held-out split is only for final runs; pass final=True (--final)")
     # Data files are stored in a fixed shuffled order, so the first `limit` items are a fair sample.
     data = {s: _load_suite(s, split, Path(data_dir))[:limit] for s in suites}
     card_id = load_card(card_path).id if card_path is not None else None
+    run_kind = "screen" if limit is not None else "full"
+    sandbox_profile = "stdlib-bwrap-v1" if "sandbox" in suites else None
 
     scores: dict[str, list[float]] = {}
+    sub_metrics: dict[str, float] = {}
+    transcripts: dict[str, list[dict]] = {}
     failure, gen = None, None
+    decoding = "unknown"
+    thinking = False
+    resolved_parser_mode = parser_mode if parser_mode is not None else "strict-v1"
     with gpu_slot(f"eval:{split}:{','.join(suites)}", lock_path=LOCK_PATH), VramMeter() as meter:
-        start = time.monotonic()
+        wall_start = time.time()
+        mono_start = time.monotonic()
         try:
-            gen = _Counted(gen_factory())
+            raw_gen = gen_factory()
+            decoding = getattr(raw_gen, "decoding", "unknown")
+            thinking = bool(getattr(raw_gen, "thinking", False))
+            gen_parser_mode = getattr(raw_gen, "parser_mode", None)
+            if (
+                parser_mode is not None
+                and gen_parser_mode is not None
+                and parser_mode != gen_parser_mode
+            ):
+                raise ValueError(
+                    f"parser_mode mismatch: run_eval got {parser_mode!r}, "
+                    f"generator reports {gen_parser_mode!r}"
+                )
+            resolved_parser_mode = (
+                parser_mode
+                if parser_mode is not None
+                else (gen_parser_mode if gen_parser_mode is not None else "strict-v1")
+            )
+            if resolved_parser_mode not in PARSER_MODES:
+                raise ValueError(
+                    f"unknown parser_mode {resolved_parser_mode!r}; expected one of {PARSER_MODES}"
+                )
+            gen = _RecordingGen(raw_gen)
         except ModelLoadError as e:
             failure = str(e)
         if gen is not None:
@@ -118,21 +262,60 @@ def run_eval(
                 _log_heldout(gen.name, card_id)
             try:
                 for suite in suites:
-                    scores[suite] = _run_suite(suite, gen, data[suite])
+                    suite_scores, suite_transcripts, suite_subs = _run_suite(
+                        suite, gen, data[suite], norm_mode
+                    )
+                    scores[suite] = suite_scores
+                    transcripts[suite] = suite_transcripts
+                    sub_metrics.update(suite_subs)
             except Exception as e:  # e.g. CUDA out of memory at long context: leave a record, then fail loudly
-                if card_path is not None:
-                    hours = (time.monotonic() - start) / 3600
+                if card_path is not None and not (
+                    run_kind == "screen" and _card_has_protected_result(card_path)
+                ):
+                    hours = (time.monotonic() - mono_start) / 3600
                     record_result(card_path, Result(
                         "failed", {}, None, None, hours, f"{gen.name}: {type(e).__name__}: {e}", None,
                         hardware_profile(),
                     ))
                 raise
-        gpu_hours = (time.monotonic() - start) / 3600
+        monotonic_seconds = time.monotonic() - mono_start
+        wall_seconds = time.time() - wall_start
+        gpu_hours = monotonic_seconds / 3600
+
+    provenance = build_provenance(
+        parser_mode=resolved_parser_mode,
+        norm_mode=norm_mode,
+        extractor_version=EXTRACTOR_VERSION,
+        decoding=decoding,
+        thinking=thinking,
+        run_kind=run_kind,
+        sandbox_profile=sandbox_profile,
+        wall_seconds=wall_seconds,
+        monotonic_seconds=monotonic_seconds,
+        idle_context_mib=meter.idle_context_mib,
+    )
 
     if failure is not None:
-        report = EvalReport({}, {}, meter.peak_mib, 0.0, gpu_hours, "failed", failure)
+        report = EvalReport(
+            {},
+            {},
+            meter.peak_mib,
+            0.0,
+            gpu_hours,
+            "failed",
+            failure,
+            provenance=provenance,
+            wall_seconds=wall_seconds,
+            monotonic_seconds=monotonic_seconds,
+        )
         if card_path is not None:
-            record_result(card_path, Result("failed", {}, meter.peak_mib, None, gpu_hours, failure, None, hardware_profile()))
+            if run_kind == "screen" and _card_has_protected_result(card_path):
+                report.notes = (
+                    (report.notes + "; " if report.notes else "")
+                    + "screen run did not overwrite existing full result on card"
+                )
+            else:
+                record_result(card_path, Result("failed", {}, meter.peak_mib, None, gpu_hours, failure, None, hardware_profile()))
         return report
     report = EvalReport(
         scores,
@@ -141,25 +324,64 @@ def run_eval(
         tokens_per_second(gen.n_tokens, gen.seconds),
         gpu_hours,
         "ok",
+        sub_metrics=sub_metrics,
+        transcripts=transcripts,
+        provenance=provenance,
+        wall_seconds=wall_seconds,
+        monotonic_seconds=monotonic_seconds,
     )
     if card_path is not None:
-        # Numbers without a verdict: win/tie/loss comes from a paired comparison with the baseline.
-        record_result(card_path, Result(
-            "measured", {f"{split}/{s}": m for s, m in report.means.items()}, report.peak_vram_mib,
-            report.tokens_per_s, gpu_hours, f"{gen.name}; verdict needs a paired comparison", None,
-            hardware_profile(),
-        ))
+        if run_kind == "screen" and _card_has_protected_result(card_path):
+            report.notes = (
+                (report.notes + "; " if report.notes else "")
+                + "screen run did not overwrite existing full result on card"
+            )
+        else:
+            prefix = "screen/" if run_kind == "screen" else ""
+            note_prefix = "[screen] " if run_kind == "screen" else ""
+            # Numbers without a verdict: win/tie/loss comes from a paired comparison with the baseline.
+            record_result(card_path, Result(
+                "measured", {f"{prefix}{split}/{s}": m for s, m in report.means.items()}, report.peak_vram_mib,
+                report.tokens_per_s, gpu_hours, f"{note_prefix}{gen.name}; verdict needs a paired comparison", None,
+                hardware_profile(),
+            ))
     return report
 
 
-def save_report(report: EvalReport, model: str, split: str, path: Path) -> None:
-    """Write the full report, per-item scores included, so two runs can be compared item by item."""
+def save_report(
+    report: EvalReport,
+    model: str,
+    split: str,
+    path: Path,
+    *,
+    transcripts_path: Path | None = None,
+) -> None:
+    """Write the full report JSON and per-item JSONL transcripts for comparison and auditing."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
+    tpath = Path(transcripts_path) if transcripts_path is not None else path.with_suffix(".transcripts.jsonl")
+    tpath.parent.mkdir(parents=True, exist_ok=True)
+    lines = [
+        json.dumps(entry)
+        for entries in report.transcripts.values()
+        for entry in entries
+    ]
+    tpath.write_text("\n".join(lines) + ("\n" if lines else ""))
     path.write_text(json.dumps({
-        "model": model, "split": split, "status": report.status, "notes": report.notes,
-        "scores": report.scores, "means": report.means, "peak_vram_mib": report.peak_vram_mib,
-        "tokens_per_s": report.tokens_per_s, "gpu_hours": report.gpu_hours,
+        "model": model,
+        "split": split,
+        "status": report.status,
+        "notes": report.notes,
+        "scores": report.scores,
+        "sub_metrics": report.sub_metrics,
+        "means": report.means,
+        "peak_vram_mib": report.peak_vram_mib,
+        "tokens_per_s": report.tokens_per_s,
+        "gpu_hours": report.gpu_hours,
+        "wall_seconds": report.wall_seconds,
+        "monotonic_seconds": report.monotonic_seconds,
+        "provenance": report.provenance,
+        "transcripts_path": str(tpath),
         "hardware": hardware_profile(),
     }, indent=2))
 

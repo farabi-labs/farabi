@@ -90,3 +90,87 @@ class MicroLM(nn.Module):
 def count_params(model: nn.Module) -> int:
     """Distinct parameters; a weight shared across loops or tied to the readout counts once."""
     return sum(p.numel() for p in model.parameters())
+
+
+def build_baseline_graph_spec(
+    *,
+    vocab: int,
+    d_model: int,
+    n_layers: int,
+    n_heads: int,
+    max_seq_len: int = 8192,
+    precision: str = "fp32",
+    placement: str = "cpu",
+    target_profile: str = "8gb-laptop",
+):
+    """Build a uniform-precision/placement GraphSpec equivalent to the baseline stack."""
+    from farabi.core.graph import GraphSpec, NodeSpec
+
+    if n_layers < 0:
+        raise ValueError(f"n_layers must be non-negative, got {n_layers}")
+
+    nodes: dict[str, NodeSpec] = {}
+    steps: list[str] = []
+    for i in range(n_layers):
+        attn_id = f"attn_{i}"
+        mlp_id = f"mlp_{i}"
+        nodes[attn_id] = NodeSpec(
+            plugin="softmax_attn",
+            kind="mixer",
+            config={
+                "d_model": d_model,
+                "n_heads": n_heads,
+                "n_kv_heads": n_heads,
+                "bias": True,
+            },
+            precision=precision,  # type: ignore[arg-type]
+            placement=placement,  # type: ignore[arg-type]
+        )
+        nodes[mlp_id] = NodeSpec(
+            plugin="mlp",
+            kind="channel",
+            config={
+                "d_model": d_model,
+                "expansion": 4,
+                "activation": "gelu",
+            },
+            precision=precision,  # type: ignore[arg-type]
+            placement=placement,  # type: ignore[arg-type]
+        )
+        steps.extend([attn_id, mlp_id])
+
+    return GraphSpec(
+        schema_version=1,
+        id="micro-baseline",
+        description="Baseline byte-level Transformer micro graph.",
+        license="MIT",
+        origin="scratch",
+        target_profile=target_profile,
+        encoder=NodeSpec(
+            plugin="byte",
+            kind="encoder",
+            config={
+                "vocab_size": vocab,
+                "d_model": d_model,
+                "max_seq_len": max_seq_len,
+            },
+            precision=precision,  # type: ignore[arg-type]
+            placement=placement,  # type: ignore[arg-type]
+        ),
+        nodes=nodes,
+        depth_schedule={"plugin": "sequential", "steps": steps},
+        memory=None,
+        readouts={
+            "lm_head": NodeSpec(
+                plugin="lm_head",
+                kind="readout",
+                config={
+                    "d_model": d_model,
+                    "vocab_size": vocab,
+                    "tied_from": "encoder.embed.weight",
+                },
+                precision=precision,  # type: ignore[arg-type]
+                placement=placement,  # type: ignore[arg-type]
+            )
+        },
+    )

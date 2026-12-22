@@ -6,7 +6,7 @@ from typing import Literal
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
 
-from farabi.eval.formats import PARSERS, detect_format
+from farabi.eval.formats import PARSER_MODES, detect_format, get_parser
 from farabi.eval.types import DEFAULT_TAGS, GenResult, ModelLoadError
 from farabi.gpu.queue import gpu_slot
 
@@ -48,13 +48,21 @@ def tool_tags(chat_template: str | None) -> tuple[str, str]:
 
 class HFGenerator:
     def __init__(
-        self, model_id: str, precision: Precision, decoding: Decoding = "greedy", thinking: bool = False
+        self,
+        model_id: str,
+        precision: Precision,
+        decoding: Decoding = "greedy",
+        thinking: bool = False,
+        parser_mode: str = "strict-v1",
     ) -> None:
         kwargs = _load_kwargs(precision)
         if decoding not in ("greedy", "sample"):
             raise ValueError(f"decoding must be greedy or sample, not {decoding!r}")
+        if parser_mode not in PARSER_MODES:
+            raise ValueError(f"parser_mode must be one of {PARSER_MODES}, not {parser_mode!r}")
         self.decoding = decoding
         self.thinking = thinking
+        self.parser_mode = parser_mode
         self.name = f"{model_id}@{precision}" + ("+sample" if decoding == "sample" else "") + (
             "+think" if thinking else ""
         )
@@ -73,6 +81,7 @@ class HFGenerator:
         self.model.eval()
         self.tags = tool_tags(self.tokenizer.chat_template)
         self.format = detect_format(self.tokenizer.chat_template)
+        self._parser = get_parser(self.format, self.parser_mode)
 
     def generate(
         self, messages: list[dict], tools: list[dict] | None, max_new_tokens: int, seed: int
@@ -98,7 +107,7 @@ class HFGenerator:
         new_ids = out[0, inputs["input_ids"].shape[1] :].tolist()
         # Keep special tokens: some families' tool-call tags are special tokens.
         text = _answer(self.tokenizer.decode(_strip_eos(new_ids, self.model.generation_config.eos_token_id)))
-        calls, malformed = PARSERS[self.format](text, tools)
+        calls, malformed = self._parser(text, tools)
         return GenResult(text, calls, malformed, len(new_ids), seconds)
 
 

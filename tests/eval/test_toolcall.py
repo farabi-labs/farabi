@@ -3,7 +3,13 @@ from pathlib import Path
 
 import pytest
 
-from farabi.eval.toolcall import load_items, run_toolcall, score_call
+from farabi.eval.toolcall import (
+    NORM_MODES,
+    load_items,
+    run_toolcall,
+    score_call,
+    split_toolcall_submetrics,
+)
 from farabi.eval.types import ToolCall
 from farabi.models.fake import FakeGenerator
 
@@ -66,3 +72,58 @@ def test_load_items_rejects_item_without_split(tmp_path):
     path.write_text(json.dumps({"id": "no-split-7", "messages": [], "tools": [], "gold": []}) + "\n")
     with pytest.raises(ValueError, match="no-split-7"):
         load_items(path, "dev")
+
+
+def test_strict_norm_mode_rejects_loose_punctuation_and_dot_underscore_collision():
+    assert NORM_MODES == ("bfcl-loose", "strict")
+
+    gold_punct = [{"name": "fn", "arguments": {"s": ["foo_bar"]}}]
+    pred_punct = [ToolCall("fn", {"s": "f.o o/b-a*r^"})]
+    assert score_call(pred_punct, gold_punct, alternatives=True, norm_mode="bfcl-loose") == 1.0
+    assert score_call(pred_punct, gold_punct, alternatives=True, norm_mode="strict") == 0.0
+
+    gold_dot = [{"name": "math.sqrt", "arguments": {"x": [4]}}]
+    pred_dot = [ToolCall("math_sqrt", {"x": 4})]
+    assert score_call(pred_dot, gold_dot, alternatives=True, norm_mode="bfcl-loose") == 1.0
+    assert score_call(pred_dot, gold_dot, alternatives=True, norm_mode="strict") == 0.0
+
+    with pytest.raises(ValueError, match="norm_mode"):
+        score_call(pred_dot, gold_dot, alternatives=True, norm_mode="unknown")
+
+    items = [{
+        "id": "dot-1",
+        "messages": [{"role": "user", "content": "sqrt 4"}],
+        "tools": [],
+        "gold": gold_dot,
+        "gold_alternatives": True,
+        "split": "dev",
+    }]
+    strict_gen = FakeGenerator(['<tool_call>{"name":"math_sqrt","arguments":{"x":4}}</tool_call>'])
+    loose_gen = FakeGenerator(['<tool_call>{"name":"math_sqrt","arguments":{"x":4}}</tool_call>'])
+    assert run_toolcall(loose_gen, items, seed=0, norm_mode="bfcl-loose") == [1.0]
+    assert run_toolcall(strict_gen, items, seed=0, norm_mode="strict") == [0.0]
+
+
+def test_split_toolcall_submetrics_separates_abstention():
+    items = [
+        {"id": "a1", "category": "simple", "gold": ADD_GOLD},
+        {"id": "a2", "category": "multiple", "gold": ADD_GOLD},
+        {"id": "i1", "category": "irrelevance", "gold": []},
+        {"id": "i2", "category": "live_irrelevance", "gold": []},
+    ]
+    metrics = split_toolcall_submetrics(items, [1.0, 0.0, 1.0, 1.0])
+    assert metrics == {
+        "toolcall_overall": pytest.approx(0.75),
+        "toolcall_exec": pytest.approx(0.5),
+        "toolcall_abstention": pytest.approx(1.0),
+    }
+
+    assert split_toolcall_submetrics(items[:2], [1.0, 0.0]) == {
+        "toolcall_overall": pytest.approx(0.5),
+        "toolcall_exec": pytest.approx(0.5),
+    }
+    assert split_toolcall_submetrics(items[2:], [1.0, 0.0]) == {
+        "toolcall_overall": pytest.approx(0.5),
+        "toolcall_abstention": pytest.approx(0.5),
+    }
+    assert split_toolcall_submetrics([], []) == {}

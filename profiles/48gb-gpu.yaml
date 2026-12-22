@@ -1,0 +1,11 @@
+# Unmeasured reference profile for a 48 GB datacenter/workstation GPU.
+id: 48gb-gpu
+vram_total_mib: 49152
+torch_usable_mib: null
+idle_context_mib: 800
+vram_budget_mib: 46000
+ram_gb: 128.0
+target_context: 65536
+allow_cpu_offload: false
+num_gpus: 1
+measured: false

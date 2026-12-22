@@ -66,3 +66,153 @@ def test_crash_after_load_leaves_a_failed_result_and_still_raises(tmp_path, monk
         run_eval(lambda: FakeGenerator([]), ["reasoning"], "dev", False, card, TINY)
     result = load_card(card).result
     assert result.status == "failed" and "IndexError" in result.notes
+
+
+def test_save_report_writes_provenance_submetrics_and_transcripts(tmp_path, monkeypatch):
+    monkeypatch.setattr(run_mod, "LOCK_PATH", tmp_path / "gpu.lock")
+    script = ['<tool_call>{"name":"add","arguments":{"a":1,"b":2}}</tool_call>', "Hello!", "So 42", "Answer (C)."]
+    report = run_eval(lambda: FakeGenerator(script), ["toolcall", "reasoning"], "dev", False, None, TINY)
+    out = tmp_path / "r.json"
+    save_report(report, "fake@bf16", "dev", out)
+
+    data = json.loads(out.read_text())
+    prov = data["provenance"]
+    for key in (
+        "git_sha",
+        "git_dirty",
+        "parser_version",
+        "extractor_version",
+        "kernel_backends",
+        "wall_seconds",
+        "monotonic_seconds",
+        "run_kind",
+    ):
+        assert key in prov
+    assert prov["run_kind"] == "full"
+    assert prov["parser_version"] == "strict-v1"
+    assert data["sub_metrics"]["toolcall_overall"] == 1.0
+    assert data["sub_metrics"]["toolcall_exec"] == 1.0
+    assert data["sub_metrics"]["toolcall_abstention"] == 1.0
+
+    tpath = tmp_path / "r.transcripts.jsonl"
+    assert tpath.exists()
+    rows = [json.loads(line) for line in tpath.read_text().splitlines()]
+    assert len(rows) == 4
+    expected_keys = {"suite", "id", "raw_text", "parsed_calls", "malformed", "n_tokens", "seconds", "score"}
+    for row in rows:
+        assert set(row.keys()) == expected_keys
+    assert rows[0]["parsed_calls"] == [{"name": "add", "arguments": {"a": 1, "b": 2}}]
+
+
+def test_sandbox_transcript_preserves_turns_and_parsed_calls(tmp_path, monkeypatch):
+    monkeypatch.setattr(run_mod, "LOCK_PATH", tmp_path / "gpu.lock")
+    script = [
+        '<tool_call>{"name":"list_files","arguments":{}}</tool_call>'
+        '<tool_call>{"name":"bogus_tool","arguments":{}}</tool_call>',
+        "Done",
+        "Done",
+    ]
+    report = run_eval(lambda: FakeGenerator(script), ["sandbox"], "dev", False, None, TINY)
+    row = report.transcripts["sandbox"][0]
+    turns = row["turns"]
+    assert len(turns) == 2
+    assert turns[0]["parsed_calls"] == [
+        {"name": "list_files", "arguments": {}},
+        {"name": "bogus_tool", "arguments": {}},
+    ]
+    assert len(turns[0]["tool_results"]) == 2
+    assert turns[0]["tool_results"][0]["name"] == "list_files"
+    assert turns[0]["tool_results"][0]["is_error"] is False
+    assert turns[0]["tool_results"][1]["name"] == "bogus_tool"
+    assert turns[0]["tool_results"][1]["is_error"] is True
+    assert "unknown tool" in turns[0]["tool_results"][1]["content"]
+    assert len(row["tool_errors"]) == 1
+    assert row["malformed"] is True
+    assert turns[1]["raw_text"] == "Done"
+    assert row["parsed_calls"] == [
+        {"name": "list_files", "arguments": {}},
+        {"name": "bogus_tool", "arguments": {}},
+    ]
+
+
+def test_screen_run_uses_screen_keys_and_never_overwrites_full_result(tmp_path, monkeypatch):
+    monkeypatch.setattr(run_mod, "LOCK_PATH", tmp_path / "gpu.lock")
+    card = _card(tmp_path)
+    full_script = [
+        '<tool_call>{"name":"add","arguments":{"a":1,"b":2}}</tool_call>',
+        "Hello!",
+    ]
+    run_eval(lambda: FakeGenerator(full_script), ["toolcall"], "dev", False, card, TINY)
+    full_result = load_card(card).result
+    assert "dev/toolcall" in full_result.scores
+
+    screen_report = run_eval(
+        lambda: FakeGenerator(["wrong"]),
+        ["toolcall"],
+        "dev",
+        False,
+        card,
+        TINY,
+        limit=1,
+    )
+    assert "did not overwrite" in screen_report.notes
+    assert load_card(card).result.scores == full_result.scores
+
+    screen_card = _card(tmp_path / "screen")
+    run_eval(
+        lambda: FakeGenerator(["wrong"]),
+        ["toolcall"],
+        "dev",
+        False,
+        screen_card,
+        TINY,
+        limit=1,
+    )
+    screen_result = load_card(screen_card).result
+    assert "screen/dev/toolcall" in screen_result.scores
+    assert "dev/toolcall" not in screen_result.scores
+    assert screen_result.notes.startswith("[screen] ")
+
+    # A failing or crashing screen run must not overwrite an existing full measured result.
+    import pytest
+    from farabi.eval.types import ModelLoadError
+
+    def _fail_load():
+        raise ModelLoadError("OOM on screen load")
+
+    fail_report = run_eval(_fail_load, ["toolcall"], "dev", False, card, TINY, limit=1)
+    assert fail_report.status == "failed"
+    assert "did not overwrite" in fail_report.notes
+    assert load_card(card).result.status == "measured"
+    assert load_card(card).result.scores == full_result.scores
+
+    with pytest.raises(IndexError):
+        run_eval(lambda: FakeGenerator([]), ["toolcall"], "dev", False, card, TINY, limit=1)
+    assert load_card(card).result.status == "measured"
+    assert load_card(card).result.scores == full_result.scores
+
+
+def test_run_eval_empty_string_parser_mode_is_rejected(tmp_path, monkeypatch):
+    import pytest
+
+    monkeypatch.setattr(run_mod, "LOCK_PATH", tmp_path / "gpu.lock")
+
+    class EmptyModeGen(FakeGenerator):
+        parser_mode = ""
+
+    with pytest.raises(ValueError, match="parser_mode"):
+        run_eval(lambda: EmptyModeGen(["ok", "ok"]), ["reasoning"], "dev", False, None, TINY)
+
+
+def test_limit_marks_run_kind_screen(tmp_path, monkeypatch):
+    monkeypatch.setattr(run_mod, "LOCK_PATH", tmp_path / "gpu.lock")
+    report = run_eval(
+        lambda: FakeGenerator(['<tool_call>{"name":"add","arguments":{"a":1,"b":2}}</tool_call>']),
+        ["toolcall"],
+        "dev",
+        False,
+        None,
+        TINY,
+        limit=1,
+    )
+    assert report.provenance["run_kind"] == "screen"

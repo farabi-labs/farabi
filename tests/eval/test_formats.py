@@ -1,4 +1,13 @@
-from farabi.eval.formats import PARSERS, detect_format, parse_function_equals, parse_function_name
+import pytest
+
+from farabi.eval.formats import (
+    PARSERS,
+    detect_format,
+    get_parser,
+    parse_function_equals,
+    parse_function_name,
+    parse_json_tags,
+)
 from farabi.eval.toolcall import score_call
 from farabi.eval.types import ToolCall
 
@@ -86,3 +95,75 @@ def test_plain_mode_is_unchanged_and_ordered():
     gold = [{"name": "a", "arguments": {"x": 1}}, {"name": "b", "arguments": {}}]
     assert score_call([ToolCall("a", {"x": 1}), ToolCall("b", {})], gold) == 1.0
     assert score_call([ToolCall("b", {}), ToolCall("a", {"x": 1})], gold) == 0.0
+
+
+def test_strict_v1_rejects_python_literal_eval():
+    tools = [{"type": "function", "function": {"name": "f", "parameters": {"type": "object", "properties": {
+        "flag": {"type": "boolean"}, "xs": {"type": "array"}, "d": {"type": "object"}, "s": {"type": "string"}}}}}]
+    raw = ('<function name="f"><param name="flag">True</param><param name="xs">[\'a\', \'b\']</param>'
+           '<param name="d">{\'k\': 1}</param><param name="s">True</param></function>')
+    calls, bad = parse_function_name(raw, tools, mode="strict-v1")
+    assert calls[0].arguments == {"flag": "True", "xs": "['a', 'b']", "d": "{'k': 1}", "s": "True"} and bad is False
+
+
+def test_xml_pylit_v1_opt_in_reads_python_literals():
+    tools = [{"type": "function", "function": {"name": "f", "parameters": {"type": "object", "properties": {
+        "flag": {"type": "boolean"}, "xs": {"type": "array"}, "d": {"type": "object"}, "s": {"type": "string"}}}}}]
+    raw = ('<function name="f"><param name="flag">True</param><param name="xs">[\'a\', \'b\']</param>'
+           '<param name="d">{\'k\': 1}</param><param name="s">True</param></function>')
+    calls, bad = parse_function_name(raw, tools, mode="xml-pylit-v1")
+    assert calls[0].arguments == {"flag": True, "xs": ["a", "b"], "d": {"k": 1}, "s": "True"} and bad is False
+
+
+def test_unclosed_inner_param_sets_malformed():
+    raw_name = '<function name="f"><param name="flag">true</param><param name="name">unclosed</function>'
+    calls, bad = parse_function_name(raw_name, None)
+    assert bad is True and calls == []
+
+    raw_eq = '<tool_call><function=f><parameter=a>1</parameter><parameter=b>unclosed</function></tool_call>'
+    calls_eq, bad_eq = parse_function_equals(raw_eq, None)
+    assert bad_eq is True and calls_eq == []
+
+
+def test_unknown_parser_mode_raises():
+    with pytest.raises(ValueError, match="parser mode"):
+        parse_function_name('<function name="f"></function>', None, mode="loose")
+    with pytest.raises(ValueError, match="parser mode"):
+        parse_function_equals("", None, mode="loose")
+    with pytest.raises(ValueError, match="parser mode"):
+        parse_json_tags("", None, mode="loose")
+    with pytest.raises(ValueError, match="parser mode"):
+        get_parser("function-name", mode="loose")
+
+
+def test_get_parser_and_default_strict_mode():
+    tools = [{"type": "function", "function": {"name": "f", "parameters": {"type": "object", "properties": {
+        "flag": {"type": "boolean"}}}}}]
+    raw = '<tool_call><function=f><parameter=flag>True</parameter></function></tool_call>'
+    assert get_parser("function-equals")(raw, tools) == ([ToolCall("f", {"flag": "True"})], False)
+    assert get_parser("function-equals", mode="xml-pylit-v1")(raw, tools) == ([ToolCall("f", {"flag": True})], False)
+    assert get_parser("json-tags")('<tool_call>{"name": "f", "arguments": {"flag": true}}</tool_call>', tools) == (
+        [ToolCall("f", {"flag": True})], False
+    )
+
+
+def test_unclosed_param_omits_only_bad_call_and_keeps_valid_sibling():
+    good = '<function name="add"><param name="a">1</param></function>'
+    bad_call = '<function name="add"><param name="a">2</param><param name="label">unclosed</function>'
+    calls, bad = parse_function_name(good + "\n" + bad_call, TOOLS)
+    assert calls == [ToolCall("add", {"a": 1})] and bad is True
+
+
+def test_non_last_unclosed_param_sets_malformed():
+    raw_name = '<function name="f"><param name="a">1<param name="b">2</param></function>'
+    calls, bad = parse_function_name(raw_name, None)
+    assert bad is True and calls == []
+
+    raw_eq = '<tool_call><function=f><parameter=a>1<parameter=b>2</parameter></function></tool_call>'
+    calls_eq, bad_eq = parse_function_equals(raw_eq, None)
+    assert bad_eq is True and calls_eq == []
+
+    # CDATA may legitimately contain literal tag-like text.
+    cdata_ok = '<function name="add"><param name="label"><![CDATA[<param name="x">1</param>]]></param></function>'
+    calls_ok, bad_ok = parse_function_name(cdata_ok, TOOLS)
+    assert bad_ok is False and calls_ok == [ToolCall("add", {"label": '<param name="x">1</param>'})]

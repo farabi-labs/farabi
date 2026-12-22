@@ -10,6 +10,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="farabi", description="Farabi micro-lab")
     sub = parser.add_subparsers(dest="command")
     _add_eval(sub)
+    _add_graph(sub)
     _add_leaderboard(sub)
     from farabi.micro.train import register_cli
 
@@ -24,6 +25,10 @@ def _add_eval(sub) -> None:
     p.add_argument("--decoding", default="greedy", choices=["greedy", "sample"],
                    help="greedy repeats exactly (default); sample uses the model's own settings, seeded")
     p.add_argument("--thinking", action="store_true", help="let the model think before it answers (off by default)")
+    p.add_argument("--parser-mode", default="strict-v1", choices=["strict-v1", "xml-pylit-v1"],
+                   help="tool-call parser mode stamped into provenance (default: strict-v1)")
+    p.add_argument("--norm-mode", default="bfcl-loose", choices=["bfcl-loose", "strict"],
+                   help="tool-call argument normalization mode (default: bfcl-loose)")
     p.add_argument("--limit", type=int, help="score only the first N items of each suite (a fixed random sample)")
     p.add_argument("--suites", default="toolcall,sandbox,reasoning", help="comma-separated suites")
     p.add_argument("--split", default="dev", choices=["dev", "heldout"])
@@ -43,8 +48,17 @@ def _eval(args) -> int:
     suites = [s.strip() for s in args.suites.split(",") if s.strip()]
     try:
         report = run_eval(
-            lambda: HFGenerator(args.model, args.precision, args.decoding, args.thinking),
-            suites, args.split, args.final, args.card, args.data_dir, args.limit,
+            lambda: HFGenerator(
+                args.model, args.precision, args.decoding, args.thinking, parser_mode=args.parser_mode
+            ),
+            suites,
+            args.split,
+            args.final,
+            args.card,
+            args.data_dir,
+            args.limit,
+            parser_mode=args.parser_mode,
+            norm_mode=args.norm_mode,
         )
     except HeldOutRefused as e:
         print(f"farabi eval: {e}", file=sys.stderr)
@@ -64,6 +78,55 @@ def _eval(args) -> int:
         "gpu_hours": round(report.gpu_hours, 4),
     }, indent=2))
     return 0 if report.status == "ok" else 1
+
+
+def _add_graph(sub) -> None:
+    p = sub.add_parser("graph", help="validate and inspect GraphSpec YAML configurations")
+    graph_sub = p.add_subparsers(dest="graph_command", required=True)
+    pv = graph_sub.add_parser("validate", help="validate a GraphSpec against a HardwareProfile")
+    pv.add_argument("--graph", type=Path, required=True, help="path to GraphSpec YAML file")
+    pv.add_argument("--profile", type=Path, required=True, help="path to HardwareProfile YAML file")
+    pv.add_argument("--mode", default="eval", choices=["train", "eval", "decode"],
+                    help="execution mode to validate (default: eval)")
+    pv.set_defaults(func=_graph_validate)
+
+
+def _graph_validate(args) -> int:
+    from farabi.core.graph import load_graph_spec, validate_graph_with_estimate
+    from farabi.plugins import register_builtin_plugins
+    from farabi.profiles import load_profile
+
+    register_builtin_plugins()
+    try:
+        spec = load_graph_spec(args.graph)
+        profile = load_profile(args.profile)
+    except Exception as exc:
+        print(json.dumps({"valid": False, "errors": [f"{type(exc).__name__}: {exc}"]}, indent=2))
+        return 1
+
+    errors, est = validate_graph_with_estimate(spec, profile, mode=args.mode)
+    estimate_dict = None
+    if est is not None:
+        estimate_dict = {
+            "weights_mib": est.weights_mib,
+            "state_mib": est.state_mib,
+            "transient_mib": est.transient_mib,
+            "idle_context_mib": est.idle_context_mib,
+            "total_estimated_mib": est.total_estimated_mib,
+            "fits": est.fits,
+            "breakdown": est.breakdown,
+        }
+
+    payload = {
+        "valid": not errors,
+        "graph": spec.id,
+        "profile": profile.id,
+        "mode": args.mode,
+        "estimate": estimate_dict,
+        "errors": errors,
+    }
+    print(json.dumps(payload, indent=2))
+    return 0 if not errors else 1
 
 
 def _add_leaderboard(sub) -> None:

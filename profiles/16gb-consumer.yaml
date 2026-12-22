@@ -1,0 +1,11 @@
+# Unmeasured reference profile for a 16 GB consumer GPU.
+id: 16gb-consumer
+vram_total_mib: 16384
+torch_usable_mib: null
+idle_context_mib: 600
+vram_budget_mib: 15000
+ram_gb: 32.0
+target_context: 16384
+allow_cpu_offload: true
+num_gpus: 1
+measured: false
