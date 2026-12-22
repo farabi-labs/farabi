@@ -11,12 +11,15 @@ from farabi.core.registry import REGISTRY, NodeMemoryEstimator, NodeMemoryHint, 
 from farabi.plugins.channels.mlp import DenseMLP
 from farabi.plugins.channels.moe_routed import MoERoutedMLP
 from farabi.plugins.channels.sparse_topk import SparseTopKMLP
+from farabi.plugins.depth.adaptive_halt import AdaptiveHaltSchedule
+from farabi.plugins.depth.damped_loop import DampedLoopSchedule
 from farabi.plugins.depth.sequential import SequentialSchedule
 from farabi.plugins.encoders.byte import ByteEncoder
 from farabi.plugins.mixers.causal_conv import CausalConv1dMixer
 from farabi.plugins.mixers.gated_deltanet import GatedDeltaNetMixer
 from farabi.plugins.mixers.sliding_attn import SlidingWindowAttention
 from farabi.plugins.mixers.softmax_attn import SoftmaxAttention
+from farabi.plugins.readouts.halt_head import HaltUncertaintyReadout
 from farabi.plugins.readouts.lm_head import LMHead
 from farabi.profiles import BYTES_PER_PARAM
 
@@ -258,6 +261,33 @@ def _estimate_moe_routed(cfg: Mapping[str, Any], precision: str) -> NodeMemoryHi
     )
 
 
+def _estimate_damped_loop(cfg: Mapping[str, Any], precision: str) -> NodeMemoryHint:
+    del cfg, precision
+    return NodeMemoryHint(param_count=0.0)
+
+
+def _estimate_adaptive_halt(cfg: Mapping[str, Any], precision: str) -> NodeMemoryHint:
+    del precision
+    d_model = cfg.get("d_model")
+    if not _is_positive_int(d_model):
+        raise ValueError(
+            f"invalid depth/adaptive_halt config for estimation: d_model={d_model!r}"
+        )
+    # Linear(d_model, 1) with bias.
+    return NodeMemoryHint(param_count=float(d_model + 1))
+
+
+def _estimate_halt_head(cfg: Mapping[str, Any], precision: str) -> NodeMemoryHint:
+    del precision
+    d_model = cfg.get("d_model")
+    if not _is_positive_int(d_model):
+        raise ValueError(
+            f"invalid readout/halt_head config for estimation: d_model={d_model!r}"
+        )
+    # LayerNorm(d_model) (2*d_model) + Linear(d_model, 1) (d_model + 1).
+    return NodeMemoryHint(param_count=float(3 * d_model + 1))
+
+
 def _estimate_lm_head(cfg: Mapping[str, Any], precision: str) -> NodeMemoryHint:
     del precision
     d_model = cfg.get("d_model")
@@ -402,6 +432,44 @@ _BUILTIN_PLUGINS: tuple[tuple[PluginMeta, Callable[..., Any], NodeMemoryEstimato
     ),
     (
         PluginMeta(
+            name="damped_loop",
+            kind="depth",
+            version="0.1.0",
+            state_scaling="none",
+            supported_precisions=("fp32", "bf16"),
+            kernel_reqs=(),
+            capabilities=(
+                "loop",
+                "damped_update",
+                "cache_policy_first",
+                "cache_policy_last",
+                "cache_policy_per_loop",
+            ),
+        ),
+        DampedLoopSchedule,
+        _estimate_damped_loop,
+    ),
+    (
+        PluginMeta(
+            name="adaptive_halt",
+            kind="depth",
+            version="0.1.0",
+            state_scaling="none",
+            supported_precisions=("fp32", "bf16"),
+            kernel_reqs=(),
+            capabilities=(
+                "loop",
+                "adaptive_halt",
+                "ponder_aux_loss",
+                "early_exit",
+                "per_loop_state",
+            ),
+        ),
+        AdaptiveHaltSchedule,
+        _estimate_adaptive_halt,
+    ),
+    (
+        PluginMeta(
             name="lm_head",
             kind="readout",
             version="0.1.0",
@@ -412,6 +480,19 @@ _BUILTIN_PLUGINS: tuple[tuple[PluginMeta, Callable[..., Any], NodeMemoryEstimato
         ),
         LMHead,
         _estimate_lm_head,
+    ),
+    (
+        PluginMeta(
+            name="halt_head",
+            kind="readout",
+            version="0.1.0",
+            state_scaling="none",
+            supported_precisions=("fp32", "bf16"),
+            kernel_reqs=(),
+            capabilities=("halt_logits", "halt_prob", "uncertainty"),
+        ),
+        HaltUncertaintyReadout,
+        _estimate_halt_head,
     ),
 )
 
@@ -427,10 +508,13 @@ def register_builtin_plugins(registry: PluginRegistry = REGISTRY) -> PluginRegis
 
 
 __all__ = [
+    "AdaptiveHaltSchedule",
     "ByteEncoder",
     "CausalConv1dMixer",
+    "DampedLoopSchedule",
     "DenseMLP",
     "GatedDeltaNetMixer",
+    "HaltUncertaintyReadout",
     "LMHead",
     "MoERoutedMLP",
     "SequentialSchedule",

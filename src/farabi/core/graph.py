@@ -680,10 +680,17 @@ class ModularModel(nn.Module):
         steps: Sequence[str] = getattr(
             self.depth_schedule, "steps", self.spec.depth_schedule.get("steps", ())
         )
+        raw_loops = getattr(self.depth_schedule, "loops", None)
+        if raw_loops is None:
+            raw_loops = getattr(self.depth_schedule, "max_loops", 1)
+        loop_multiplier = (
+            raw_loops
+            if isinstance(raw_loops, int) and not isinstance(raw_loops, bool) and raw_loops > 0
+            else 1
+        )
+        step_params = sum(_module_distinct_params(self.nodes[node_id]) for node_id in steps)
         active = _module_distinct_params(self.encoder)
-        active += _module_distinct_params(self.depth_schedule)
-        for node_id in steps:
-            active += _module_distinct_params(self.nodes[node_id])
+        active += (_module_distinct_params(self.depth_schedule) + step_params) * loop_multiplier
         if self.memory is not None:
             active += _module_distinct_params(self.memory)
         for readout in self.readouts.values():
@@ -731,7 +738,7 @@ def build_model(
     _, sched_factory = registry.get(sched_kind, sched_plugin)
     sched_kwargs = dict(spec.depth_schedule.get("config") or {})
     sched_kwargs["steps"] = list(spec.depth_schedule["steps"])
-    depth_schedule = sched_factory(**sched_kwargs)
+    depth_schedule = _move_node(sched_factory(**sched_kwargs), spec.encoder)
 
     readouts = nn.ModuleDict()
     for readout_id, readout_spec in spec.readouts.items():
