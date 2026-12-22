@@ -96,6 +96,10 @@ def _load_suite(suite: str, split: str, data_dir: Path):
     return items
 
 
+def _serialize_calls(calls) -> list[dict]:
+    return [{"name": c.name, "arguments": c.arguments} for c in calls]
+
+
 def _run_suite(
     suite: str, gen: _RecordingGen, items, norm_mode: str
 ) -> tuple[list[float], list[dict], dict[str, float]]:
@@ -108,6 +112,7 @@ def _run_suite(
                 "suite": "toolcall",
                 "id": item["id"],
                 "raw_text": call["raw_text"],
+                "parsed_calls": _serialize_calls(call["parsed_calls"]),
                 "malformed": call["malformed"],
                 "n_tokens": call["n_tokens"],
                 "seconds": call["seconds"],
@@ -125,6 +130,7 @@ def _run_suite(
                 "suite": "reasoning",
                 "id": item["id"],
                 "raw_text": call["raw_text"],
+                "parsed_calls": _serialize_calls(call["parsed_calls"]),
                 "malformed": call["malformed"],
                 "n_tokens": call["n_tokens"],
                 "seconds": call["seconds"],
@@ -140,10 +146,23 @@ def _run_suite(
         score = float(run_task(gen, task, seed).success)
         calls = gen.records[before:]
         scores.append(score)
+        turns = [
+            {
+                "raw_text": c["raw_text"],
+                "parsed_calls": _serialize_calls(c["parsed_calls"]),
+                "malformed": c["malformed"],
+                "n_tokens": c["n_tokens"],
+                "seconds": c["seconds"],
+            }
+            for c in calls
+        ]
+        all_calls = [pc for t in turns for pc in t["parsed_calls"]]
         transcripts.append({
             "suite": "sandbox",
             "id": f"{task.id}:seed={seed}",
             "raw_text": calls[-1]["raw_text"] if calls else "",
+            "parsed_calls": all_calls,
+            "turns": turns,
             "malformed": any(c["malformed"] for c in calls),
             "n_tokens": sum(c["n_tokens"] for c in calls),
             "seconds": sum(c["seconds"] for c in calls),
@@ -210,7 +229,9 @@ def run_eval(
                     f"generator reports {gen_parser_mode!r}"
                 )
             resolved_parser_mode = (
-                parser_mode if parser_mode is not None else (gen_parser_mode or "strict-v1")
+                parser_mode
+                if parser_mode is not None
+                else (gen_parser_mode if gen_parser_mode is not None else "strict-v1")
             )
             if resolved_parser_mode not in PARSER_MODES:
                 raise ValueError(
@@ -285,12 +306,26 @@ def run_eval(
         monotonic_seconds=monotonic_seconds,
     )
     if card_path is not None:
-        # Numbers without a verdict: win/tie/loss comes from a paired comparison with the baseline.
-        record_result(card_path, Result(
-            "measured", {f"{split}/{s}": m for s, m in report.means.items()}, report.peak_vram_mib,
-            report.tokens_per_s, gpu_hours, f"{gen.name}; verdict needs a paired comparison", None,
-            hardware_profile(),
-        ))
+        existing = load_card(card_path).result
+        has_full_result = (
+            existing is not None
+            and existing.status == "measured"
+            and any(not k.startswith("screen/") for k in existing.scores)
+        )
+        if run_kind == "screen" and has_full_result:
+            report.notes = (
+                (report.notes + "; " if report.notes else "")
+                + "screen run did not overwrite existing full measured result on card"
+            )
+        else:
+            prefix = "screen/" if run_kind == "screen" else ""
+            note_prefix = "[screen] " if run_kind == "screen" else ""
+            # Numbers without a verdict: win/tie/loss comes from a paired comparison with the baseline.
+            record_result(card_path, Result(
+                "measured", {f"{prefix}{split}/{s}": m for s, m in report.means.items()}, report.peak_vram_mib,
+                report.tokens_per_s, gpu_hours, f"{note_prefix}{gen.name}; verdict needs a paired comparison", None,
+                hardware_profile(),
+            ))
     return report
 
 

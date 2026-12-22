@@ -16,10 +16,12 @@ PARSER_MODES = ("strict-v1", "xml-pylit-v1")
 # <tool_call><function=NAME><parameter=KEY>VALUE</parameter>...</function></tool_call>
 _EQ_CALL = re.compile(r"<tool_call>(.*?)(</tool_call>|\Z)", re.S)
 _EQ_FUNC = re.compile(r"\s*<function=([^>\s]+)>(.*)</function>\s*", re.S)
-_EQ_PARAM = re.compile(r"<parameter=([^>\s]+)>(.*?)</parameter>", re.S)
+_EQ_HEADER = re.compile(r"<parameter=([^>\s]+)>")
+_EQ_OPEN = re.compile(r"<parameter=", re.I)
 # <function name="NAME"><param name="KEY">VALUE</param>...</function>
 _NAME_FUNC = re.compile(r'<function name="([^"]+)">(.*?)(</function>|\Z)', re.S)
-_NAME_PARAM = re.compile(r'<param name="([^"]+)">(.*?)</param>', re.S)
+_NAME_HEADER = re.compile(r'<param name="([^"]+)">')
+_NAME_OPEN = re.compile(r"<param\b", re.I)
 _CDATA = re.compile(r"\A\s*<!\[CDATA\[(.*)\]\]>\s*\Z", re.S)
 
 
@@ -56,11 +58,45 @@ def _value(text: str, declared: str, mode: str):
     return text
 
 
-def _extract_params(body: str, pattern: re.Pattern[str]) -> list[tuple[str, str]] | None:
-    """Extract parameter pairs, returning None if any unclosed tag or stray markup remains."""
-    pairs = pattern.findall(body)
-    if pattern.sub("", body).strip():
-        return None
+def _extract_params(
+    body: str, open_header: re.Pattern[str], close_tag: str, nested_open: re.Pattern[str]
+) -> list[tuple[str, str]] | None:
+    """Extract parameter pairs respecting CDATA, failing on unclosed or nested tags."""
+    pairs: list[tuple[str, str]] = []
+    pos = 0
+    length = len(body)
+    while pos < length:
+        if body[pos].isspace():
+            pos += 1
+            continue
+        match = open_header.match(body, pos)
+        if match is None:
+            return None
+        key = match.group(1)
+        val_start = match.end()
+        ws_pos = val_start
+        while ws_pos < length and body[ws_pos].isspace():
+            ws_pos += 1
+        if body.startswith("<![CDATA[", ws_pos):
+            cdata_end = body.find("]]>", ws_pos + 9)
+            if cdata_end == -1:
+                return None
+            after_cdata = cdata_end + 3
+            while after_cdata < length and body[after_cdata].isspace():
+                after_cdata += 1
+            if not body.startswith(close_tag, after_cdata):
+                return None
+            raw = body[ws_pos : cdata_end + 3]
+            pos = after_cdata + len(close_tag)
+        else:
+            close_idx = body.find(close_tag, val_start)
+            if close_idx == -1:
+                return None
+            raw = body[val_start:close_idx]
+            if nested_open.search(raw):
+                return None
+            pos = close_idx + len(close_tag)
+        pairs.append((key, raw))
     return pairs
 
 
@@ -86,7 +122,7 @@ def parse_function_equals(
             malformed = True
             continue
         name = func.group(1)
-        pairs = _extract_params(func.group(2), _EQ_PARAM)
+        pairs = _extract_params(func.group(2), _EQ_HEADER, "</parameter>", _EQ_OPEN)
         if pairs is None:
             malformed = True
             continue
@@ -103,7 +139,7 @@ def parse_function_name(
         if not closed:
             malformed = True
             continue
-        pairs = _extract_params(body, _NAME_PARAM)
+        pairs = _extract_params(body, _NAME_HEADER, "</param>", _NAME_OPEN)
         if pairs is None:
             malformed = True
             continue

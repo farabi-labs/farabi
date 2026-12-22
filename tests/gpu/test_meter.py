@@ -20,6 +20,33 @@ def test_vram_meter_exposes_total_estimated_mib():
     assert isinstance(measure_idle_context_mib(), float)
 
 
+def test_sample_process_overhead_subtracts_reserved_and_ignores_other_pids(monkeypatch):
+    import os
+    import subprocess
+    from farabi.gpu import meter as meter_mod
+
+    monkeypatch.setattr(meter_mod, "_selected_gpu_uuid", lambda: "GPU-AAA")
+
+    def fake_run(cmd, **kwargs):
+        pid = os.getpid()
+        out = f"GPU-AAA, 999999, 4000\nGPU-BBB, {pid}, 2000\nGPU-AAA, {pid}, 800\n"
+        return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
+
+    monkeypatch.setattr(meter_mod.subprocess, "run", fake_run)
+    mib, source = meter_mod.sample_process_overhead_mib(reserved_mib=500.0)
+    assert source == "nvidia-smi-process"
+    assert mib == 300.0
+
+    # When compute-apps is empty (e.g., WSL2), return 0.0 / unavailable instead of other processes.
+    monkeypatch.setattr(
+        meter_mod.subprocess,
+        "run",
+        lambda cmd, **kwargs: subprocess.CompletedProcess(cmd, 0, stdout="", stderr=""),
+    )
+    mib_empty, source_empty = meter_mod.sample_process_overhead_mib(reserved_mib=100.0)
+    assert (mib_empty, source_empty) == (0.0, "unavailable")
+
+
 @pytest.mark.gpu
 def test_vram_meter_measures_peak_of_an_allocation():
     with VramMeter() as m:

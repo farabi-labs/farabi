@@ -98,9 +98,78 @@ def test_save_report_writes_provenance_submetrics_and_transcripts(tmp_path, monk
     assert tpath.exists()
     rows = [json.loads(line) for line in tpath.read_text().splitlines()]
     assert len(rows) == 4
-    expected_keys = {"suite", "id", "raw_text", "malformed", "n_tokens", "seconds", "score"}
+    expected_keys = {"suite", "id", "raw_text", "parsed_calls", "malformed", "n_tokens", "seconds", "score"}
     for row in rows:
         assert set(row.keys()) == expected_keys
+    assert rows[0]["parsed_calls"] == [{"name": "add", "arguments": {"a": 1, "b": 2}}]
+
+
+def test_sandbox_transcript_preserves_turns_and_parsed_calls(tmp_path, monkeypatch):
+    monkeypatch.setattr(run_mod, "LOCK_PATH", tmp_path / "gpu.lock")
+    script = [
+        '<tool_call>{"name":"list_files","arguments":{}}</tool_call>',
+        "Done",
+        "Done",
+    ]
+    report = run_eval(lambda: FakeGenerator(script), ["sandbox"], "dev", False, None, TINY)
+    turns = report.transcripts["sandbox"][0]["turns"]
+    assert len(turns) == 2
+    assert turns[0]["parsed_calls"] == [{"name": "list_files", "arguments": {}}]
+    assert turns[1]["raw_text"] == "Done"
+    assert report.transcripts["sandbox"][0]["parsed_calls"] == [
+        {"name": "list_files", "arguments": {}}
+    ]
+
+
+def test_screen_run_uses_screen_keys_and_never_overwrites_full_result(tmp_path, monkeypatch):
+    monkeypatch.setattr(run_mod, "LOCK_PATH", tmp_path / "gpu.lock")
+    card = _card(tmp_path)
+    full_script = [
+        '<tool_call>{"name":"add","arguments":{"a":1,"b":2}}</tool_call>',
+        "Hello!",
+    ]
+    run_eval(lambda: FakeGenerator(full_script), ["toolcall"], "dev", False, card, TINY)
+    full_result = load_card(card).result
+    assert "dev/toolcall" in full_result.scores
+
+    screen_report = run_eval(
+        lambda: FakeGenerator(["wrong"]),
+        ["toolcall"],
+        "dev",
+        False,
+        card,
+        TINY,
+        limit=1,
+    )
+    assert "did not overwrite" in screen_report.notes
+    assert load_card(card).result.scores == full_result.scores
+
+    screen_card = _card(tmp_path / "screen")
+    run_eval(
+        lambda: FakeGenerator(["wrong"]),
+        ["toolcall"],
+        "dev",
+        False,
+        screen_card,
+        TINY,
+        limit=1,
+    )
+    screen_result = load_card(screen_card).result
+    assert "screen/dev/toolcall" in screen_result.scores
+    assert "dev/toolcall" not in screen_result.scores
+    assert screen_result.notes.startswith("[screen] ")
+
+
+def test_run_eval_empty_string_parser_mode_is_rejected(tmp_path, monkeypatch):
+    import pytest
+
+    monkeypatch.setattr(run_mod, "LOCK_PATH", tmp_path / "gpu.lock")
+
+    class EmptyModeGen(FakeGenerator):
+        parser_mode = ""
+
+    with pytest.raises(ValueError, match="parser_mode"):
+        run_eval(lambda: EmptyModeGen(["ok", "ok"]), ["reasoning"], "dev", False, None, TINY)
 
 
 def test_limit_marks_run_kind_screen(tmp_path, monkeypatch):

@@ -152,3 +152,18 @@ def test_unclosed_param_omits_only_bad_call_and_keeps_valid_sibling():
     bad_call = '<function name="add"><param name="a">2</param><param name="label">unclosed</function>'
     calls, bad = parse_function_name(good + "\n" + bad_call, TOOLS)
     assert calls == [ToolCall("add", {"a": 1})] and bad is True
+
+
+def test_non_last_unclosed_param_sets_malformed():
+    raw_name = '<function name="f"><param name="a">1<param name="b">2</param></function>'
+    calls, bad = parse_function_name(raw_name, None)
+    assert bad is True and calls == []
+
+    raw_eq = '<tool_call><function=f><parameter=a>1<parameter=b>2</parameter></function></tool_call>'
+    calls_eq, bad_eq = parse_function_equals(raw_eq, None)
+    assert bad_eq is True and calls_eq == []
+
+    # CDATA may legitimately contain literal tag-like text.
+    cdata_ok = '<function name="add"><param name="label"><![CDATA[<param name="x">1</param>]]></param></function>'
+    calls_ok, bad_ok = parse_function_name(cdata_ok, TOOLS)
+    assert bad_ok is False and calls_ok == [ToolCall("add", {"label": '<param name="x">1</param>'})]
