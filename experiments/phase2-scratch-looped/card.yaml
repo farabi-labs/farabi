@@ -1,0 +1,37 @@
+id: phase2-scratch-looped
+track: explore
+axis: B
+rung: micro
+hypothesis: 2 unique GQA Transformer blocks looped 2x via damped_loop (damping=0.5,
+  cache_policy=per_loop) achieve comparable 100-step val_loss to the 4-layer baseline
+  using roughly half the distinct transformer-block parameters.
+change: micro-looped-transformer GraphSpec (2x softmax_attn + 2x gelu mlp repeated
+  2 loops with damping=0.5, tied byte lm_head) trained for 100 steps at seq_len=128,
+  batch_size=16, seed=0 in fp32.
+metric: val_loss
+win_margin: val_loss <= baseline + 0.05 with ~50% fewer distinct non-embedding params
+gpu_budget_hours: 0.1
+baseline_id: phase2-scratch-baseline
+result:
+  status: measured
+  scores:
+    val_loss: 2.6874037384986877
+    params: 395776.0
+    distinct_params: 395776.0
+    active_per_token: 791296.0
+    steps: 100.0
+    wall_seconds: 0.4825868606567383
+    monotonic_seconds: 0.4825856300012674
+  peak_vram_mib: 130.0
+  tokens_per_s: 424380.64307771064
+  gpu_hours: 0.00013405156388924096
+  notes: '100-step fp32 architectural smoke comparison on data/scratch_corpus.txt
+    (not a converged scaling law); graph_id=micro-looped-transformer; kernel_backends={''causal_conv1d'':
+    ''torch-fallback'', ''flash_linear_attention'': ''torch-fallback''}; active_per_token
+    follows count_params() convention (tied lm_head +32768; MoE counts all n_experts).'
+  verified_by: null
+  hardware:
+    gpu: NVIDIA GeForce RTX 5070 Laptop GPU
+    vram_mib: 8123
+    ram_gb: 15.3
+    torch: 2.15.0+cu134

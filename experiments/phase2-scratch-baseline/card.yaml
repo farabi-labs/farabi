@@ -1,0 +1,37 @@
+id: phase2-scratch-baseline
+track: explore
+axis: baseline
+rung: micro
+hypothesis: 4-layer byte-level causal GQA Transformer baseline converges smoothly
+  over 100 equal-budget steps in fp32 on RTX 5070 Laptop GPU within the 7,500 MiB
+  VRAM budget and establishes the reference val_loss and throughput.
+change: Unmodified micro-transformer-baseline GraphSpec (4x softmax_attn + 4x gelu
+  mlp, sequential schedule, tied byte lm_head) trained for 100 steps at seq_len=128,
+  batch_size=16, seed=0 in fp32.
+metric: val_loss
+win_margin: reference baseline (no delta required)
+gpu_budget_hours: 0.1
+baseline_id: phase2-scratch-baseline
+result:
+  status: measured
+  scores:
+    val_loss: 2.633882999420166
+    params: 758528.0
+    distinct_params: 758528.0
+    active_per_token: 791296.0
+    steps: 100.0
+    wall_seconds: 0.6924490928649902
+    monotonic_seconds: 0.6924475859996164
+  peak_vram_mib: 134.0
+  tokens_per_s: 295762.4578968688
+  gpu_hours: 0.00019234655166656012
+  notes: '100-step fp32 architectural smoke comparison on data/scratch_corpus.txt
+    (not a converged scaling law); graph_id=micro-transformer-baseline; kernel_backends={''causal_conv1d'':
+    ''torch-fallback'', ''flash_linear_attention'': ''torch-fallback''}; active_per_token
+    follows count_params() convention (tied lm_head +32768; MoE counts all n_experts).'
+  verified_by: null
+  hardware:
+    gpu: NVIDIA GeForce RTX 5070 Laptop GPU
+    vram_mib: 8123
+    ram_gb: 15.3
+    torch: 2.15.0+cu134
