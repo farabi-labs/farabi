@@ -438,6 +438,7 @@ def _infer_builtin_hints(node: NodeSpec) -> tuple[float, float] | None:
 
 def _build_estimator_nodes(
     labeled_nodes: list[tuple[str, NodeSpec]],
+    registry: PluginRegistry = REGISTRY,
 ) -> tuple[dict[str, dict[str, Any]], list[str]]:
     estimator_nodes: dict[str, dict[str, Any]] = {}
     hint_errors: list[str] = []
@@ -474,13 +475,24 @@ def _build_estimator_nodes(
                     entry["param_count"] = inferred_params
                 if not has_state_hint:
                     entry["state_bytes_per_token"] = inferred_state_bpt
-            elif (
-                isinstance(node.placement, str)
-                and node.placement.strip()
-                and normalize_placement(node.placement) == "cuda"
-                and not has_weight_hint
-            ):
-                hint_errors.append(f"node {label!r} on CUDA lacks estimator hints")
+            elif isinstance(node.placement, str) and node.placement.strip():
+                try:
+                    is_cuda = normalize_placement(node.placement) == "cuda"
+                except ValueError:
+                    is_cuda = False
+                if is_cuda:
+                    if not has_weight_hint:
+                        hint_errors.append(f"node {label!r} on CUDA lacks estimator hints")
+                    if not has_state_hint:
+                        try:
+                            meta, _ = registry.get(node.kind, node.plugin)
+                        except KeyError:
+                            meta = None
+                        if meta is not None and meta.state_scaling != "none":
+                            hint_errors.append(
+                                f"node {label!r} on CUDA with state_scaling={meta.state_scaling!r} "
+                                "lacks state estimator hints"
+                            )
 
         estimator_nodes[label] = entry
 
@@ -502,7 +514,7 @@ def validate_graph_with_estimate(
         registry=registry,
     )
 
-    estimator_nodes, hint_errors = _build_estimator_nodes(labeled_nodes)
+    estimator_nodes, hint_errors = _build_estimator_nodes(labeled_nodes, registry=registry)
     errors.extend(hint_errors)
     if hint_errors:
         return errors, None

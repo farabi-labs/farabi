@@ -580,6 +580,118 @@ def test_unknown_cuda_plugin_without_hints_fails_loudly(override) -> None:
     assert any("lacks estimator hints" in e and "nodes.attn_0" in e for e in errors)
 
 
+def _register_custom_mixer(registry: PluginRegistry, state_scaling: str) -> None:
+    class _CustomMixer(torch.nn.Module):
+        def __init__(self, d_model: int = 32) -> None:
+            super().__init__()
+            self.proj = torch.nn.Linear(d_model, d_model)
+
+        def forward(self, x: torch.Tensor, state: object, ctx: ExecContext):
+            return self.proj(x), state
+
+    registry.register(
+        PluginMeta(
+            name="custom_mixer",
+            kind="mixer",
+            version="0.1.0",
+            state_scaling=state_scaling,  # type: ignore[arg-type]
+            supported_precisions=("bf16", "fp32"),
+        ),
+        _CustomMixer,
+    )
+
+
+@pytest.mark.parametrize("state_scaling", ["O(T)", "O(W)", "O(1)"])
+@pytest.mark.parametrize(
+    "hints",
+    [
+        {"param_count": 4096},
+        {"estimated_bytes": {"weights": 8192}},
+        {"estimated_bytes": 8192},
+        {"estimated_bytes": {"weights": 8192, "transient": 512}},
+        {"estimated_bytes": {"weights": 0}},
+    ],
+)
+def test_stateful_unknown_cuda_plugin_without_state_hint_fails_loudly(
+    state_scaling: str, hints: dict
+) -> None:
+    from farabi.core.graph import validate_graph_with_estimate
+
+    registry = _fresh_registry()
+    _register_custom_mixer(registry, state_scaling)
+    spec = _make_tiny_spec(precision="bf16", placement="cuda:0", tied=True)
+    spec.nodes["attn_0"] = NodeSpec(
+        plugin="custom_mixer",
+        kind="mixer",
+        config={"d_model": 64, **hints},
+        precision="bf16",
+        placement="cuda:0",
+    )
+    profile = load_profile(PROFILE_8GB)
+
+    errors, estimate = validate_graph_with_estimate(spec, profile, mode="eval", registry=registry)
+    assert estimate is None
+    assert any(
+        "lacks state estimator hints" in e
+        and "nodes.attn_0" in e
+        and state_scaling in e
+        for e in errors
+    )
+
+
+@pytest.mark.parametrize(
+    "state_scaling,hints,expected_state_mib",
+    [
+        ("none", {"param_count": 4096}, 0.0),
+        ("O(1)", {"param_count": 4096, "state_bytes_per_token": 0}, 0.0),
+        ("O(T)", {"estimated_bytes": {"weights": 8192, "state": 0}}, 0.0),
+        ("O(T)", {"estimated_bytes": {"weights": 8192, "state": 1024 * 1024}}, 1.0),
+    ],
+)
+def test_unknown_cuda_plugin_with_explicit_state_or_stateless_passes(
+    state_scaling: str, hints: dict, expected_state_mib: float
+) -> None:
+    from farabi.core.graph import validate_graph_with_estimate
+
+    registry = _fresh_registry()
+    _register_custom_mixer(registry, state_scaling)
+    spec = _make_tiny_spec(precision="bf16", placement="cuda:0", tied=True)
+    spec.nodes["attn_0"] = NodeSpec(
+        plugin="custom_mixer",
+        kind="mixer",
+        config={"d_model": 64, **hints},
+        precision="bf16",
+        placement="cuda:0",
+    )
+    profile = load_profile(PROFILE_8GB)
+
+    errors, estimate = validate_graph_with_estimate(spec, profile, mode="eval", registry=registry)
+    assert errors == []
+    assert estimate is not None
+    assert estimate.fits is True
+    # attn_1 contributes 1.0 MiB of bf16 KV state at target_context=8192.
+    assert estimate.state_mib == pytest.approx(1.0 + expected_state_mib)
+
+
+def test_unregistered_cuda_plugin_and_malformed_placement_do_not_crash_hint_check() -> None:
+    from farabi.core.graph import validate_graph_with_estimate
+
+    registry = _fresh_registry()
+    spec = _make_tiny_spec(precision="bf16", placement="cuda:0", tied=True)
+    spec.nodes["attn_0"] = NodeSpec(
+        plugin="missing_mixer",
+        kind="mixer",
+        config={"d_model": 64},
+        precision="bf16",
+        placement="cuda:0",
+    )
+    profile = load_profile(PROFILE_8GB)
+
+    errors, estimate = validate_graph_with_estimate(spec, profile, mode="eval", registry=registry)
+    assert estimate is None
+    assert any("lacks estimator hints" in e and "nodes.attn_0" in e for e in errors)
+
+
 def test_modular_model_rejects_state_in_non_decode_mode() -> None:
     registry = _fresh_registry()
     profile = load_profile(PROFILE_8GB)
