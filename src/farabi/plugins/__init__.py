@@ -11,6 +11,7 @@ from farabi.plugins.channels.mlp import DenseMLP
 from farabi.plugins.depth.sequential import SequentialSchedule
 from farabi.plugins.encoders.byte import ByteEncoder
 from farabi.plugins.mixers.causal_conv import CausalConv1dMixer
+from farabi.plugins.mixers.gated_deltanet import GatedDeltaNetMixer
 from farabi.plugins.mixers.sliding_attn import SlidingWindowAttention
 from farabi.plugins.mixers.softmax_attn import SoftmaxAttention
 from farabi.plugins.readouts.lm_head import LMHead
@@ -91,6 +92,40 @@ def _estimate_causal_conv(cfg: Mapping[str, Any], precision: str) -> NodeMemoryH
     prec = precision.strip() if isinstance(precision, str) else ""
     elem_bytes = BYTES_PER_PARAM.get(prec, 0.0)
     fixed_state_bytes = float(inner_dim * (kernel_size - 1) * elem_bytes)
+    return NodeMemoryHint(
+        param_count=float(params),
+        state_bytes_per_token=0.0,
+        fixed_state_bytes=fixed_state_bytes,
+    )
+
+
+def _estimate_gated_deltanet(cfg: Mapping[str, Any], precision: str) -> NodeMemoryHint:
+    del precision
+    d_model = cfg.get("d_model")
+    n_heads = cfg.get("n_heads", 4)
+    head_dim = cfg.get("head_dim")
+    bias = bool(cfg.get("bias", False))
+    if not (_is_positive_int(d_model) and _is_positive_int(n_heads)):
+        raise ValueError(
+            f"invalid mixer/gated_deltanet config for estimation: "
+            f"d_model={d_model!r}, n_heads={n_heads!r}, head_dim={head_dim!r}"
+        )
+    if head_dim is None:
+        if d_model % n_heads != 0:
+            raise ValueError(f"d_model={d_model} must be divisible by n_heads={n_heads}")
+        resolved_head_dim = d_model // n_heads
+    else:
+        if not _is_positive_int(head_dim):
+            raise ValueError(
+                f"invalid mixer/gated_deltanet config for estimation: head_dim={head_dim!r}"
+            )
+        resolved_head_dim = head_dim
+    inner_dim = n_heads * resolved_head_dim
+    params = 2 * d_model + 4 * d_model * inner_dim + 2 * d_model * n_heads
+    if bias:
+        params += 3 * inner_dim + 2 * n_heads + d_model
+    # Recurrent state matrix S is held strictly in float32 (4 bytes/elem).
+    fixed_state_bytes = float(n_heads * resolved_head_dim * resolved_head_dim * 4)
     return NodeMemoryHint(
         param_count=float(params),
         state_bytes_per_token=0.0,
@@ -219,6 +254,19 @@ _BUILTIN_PLUGINS: tuple[tuple[PluginMeta, Callable[..., Any], NodeMemoryEstimato
     ),
     (
         PluginMeta(
+            name="gated_deltanet",
+            kind="mixer",
+            version="0.1.0",
+            state_scaling="O(1)",
+            supported_precisions=("fp32", "bf16"),
+            kernel_reqs=("flash-linear-attention",),
+            capabilities=("causal", "recurrent", "delta_rule", "fp32_state"),
+        ),
+        GatedDeltaNetMixer,
+        _estimate_gated_deltanet,
+    ),
+    (
+        PluginMeta(
             name="sliding_attn",
             kind="mixer",
             version="0.1.0",
@@ -286,6 +334,7 @@ __all__ = [
     "ByteEncoder",
     "CausalConv1dMixer",
     "DenseMLP",
+    "GatedDeltaNetMixer",
     "LMHead",
     "SequentialSchedule",
     "SlidingWindowAttention",

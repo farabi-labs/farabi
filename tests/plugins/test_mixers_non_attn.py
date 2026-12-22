@@ -12,6 +12,7 @@ from farabi.core.registry import PluginRegistry
 from farabi.core.state import CoreState
 from farabi.plugins import register_builtin_plugins
 from farabi.plugins.mixers.causal_conv import CausalConv1dMixer
+from farabi.plugins.mixers.gated_deltanet import GatedDeltaNetMixer
 from farabi.plugins.mixers.sliding_attn import SlidingWindowAttention
 from farabi.profiles import HardwareProfile
 from farabi.profiles.estimate import MIB
@@ -354,3 +355,141 @@ def test_non_attn_mixers_registry_metadata_core_state_and_errors() -> None:
         conv(x, None, ExecContext(mode="eval", seq_len=10, causal=False))
     with pytest.raises(ValueError, match="causal"):
         attn(x, None, ExecContext(mode="eval", seq_len=10, causal=False))
+
+
+def test_gated_deltanet_full_vs_incremental_parity() -> None:
+    torch.manual_seed(10)
+    mixer = GatedDeltaNetMixer(d_model=64, n_heads=4, bias=False)
+    mixer.eval()
+
+    x = torch.randn(2, 16, 64)
+    full_out, full_state = mixer(x, None, ExecContext(mode="eval", seq_len=16, causal=True))
+    assert full_state is None
+    assert full_out.shape == (2, 16, 64)
+
+    out_prefill, state = mixer(x[:, :6], None, ExecContext(mode="decode", seq_len=6, causal=True))
+    assert state is not None
+    assert state.shape == (2, 4, 16, 16)
+    assert state.dtype == torch.float32
+
+    out_chunk, state = mixer(x[:, 6:10], state, ExecContext(mode="decode", seq_len=4, causal=True))
+    assert state is not None
+    assert state.shape == (2, 4, 16, 16)
+
+    outputs = [out_prefill, out_chunk]
+    step_ctx = ExecContext(mode="decode", seq_len=1, causal=True)
+    for t in range(10, 16):
+        out_t, state = mixer(x[:, t : t + 1], state, step_ctx)
+        assert state is not None
+        assert state.shape == (2, 4, 16, 16)
+        outputs.append(out_t)
+
+    inc_out = torch.cat(outputs, dim=1)
+    assert torch.allclose(full_out, inc_out, atol=1e-4, rtol=1e-4)
+
+    # bf16 input must still keep recurrent state in float32 and return input dtype.
+    x_bf16 = x.to(torch.bfloat16)
+    mixer_bf16 = GatedDeltaNetMixer(d_model=64, n_heads=4, bias=False).to(torch.bfloat16)
+    mixer_bf16.eval()
+    bf16_out, bf16_state = mixer_bf16(
+        x_bf16[:, :4], None, ExecContext(mode="decode", seq_len=4, causal=True)
+    )
+    assert bf16_out.dtype == torch.bfloat16
+    assert bf16_state is not None
+    assert bf16_state.dtype == torch.float32
+    assert bf16_state.shape == (2, 4, 16, 16)
+
+
+def test_gated_deltanet_state_shape_is_constant_with_sequence_length() -> None:
+    torch.manual_seed(11)
+    mixer = GatedDeltaNetMixer(d_model=64, n_heads=4, bias=False)
+    mixer.eval()
+
+    x = torch.randn(2, 40, 64)
+    _, state_5 = mixer(x[:, :5], None, ExecContext(mode="decode", seq_len=5, causal=True))
+    _, state_40 = mixer(x, None, ExecContext(mode="decode", seq_len=40, causal=True))
+
+    assert state_5 is not None and state_40 is not None
+    assert state_5.shape == (2, 4, 16, 16)
+    assert state_5.dtype == torch.float32
+    assert state_40.shape == (2, 4, 16, 16)
+    assert state_40.dtype == torch.float32
+
+
+def test_gated_deltanet_backward_finite_grads_and_backend_label() -> None:
+    torch.manual_seed(12)
+    mixer = GatedDeltaNetMixer(d_model=64, n_heads=4, bias=True)
+    assert mixer.backend == "torch-fallback"
+
+    x = torch.randn(2, 12, 64, requires_grad=True)
+    out, state = mixer(x, None, ExecContext(mode="train", seq_len=12, causal=True))
+    assert state is None
+    loss = out.pow(2).mean()
+    loss.backward()
+
+    assert x.grad is not None and torch.isfinite(x.grad).all()
+    assert x.grad.abs().sum().item() > 0.0
+    for proj_name in ("q_proj", "k_proj", "v_proj", "g_proj", "b_proj", "o_proj"):
+        proj = getattr(mixer, proj_name)
+        for p_name, param in proj.named_parameters():
+            assert param.grad is not None, f"Missing grad for {proj_name}.{p_name}"
+            assert torch.isfinite(param.grad).all(), f"Non-finite grad for {proj_name}.{p_name}"
+            assert param.grad.abs().sum().item() > 0.0, f"Zero grad for {proj_name}.{p_name}"
+
+    with pytest.raises(ValueError, match="causal"):
+        mixer(x.detach(), None, ExecContext(mode="eval", seq_len=12, causal=False))
+
+
+def test_gated_deltanet_estimator_fixed_o1_state_and_exact_params() -> None:
+    local = PluginRegistry()
+    register_builtin_plugins(local)
+    register_builtin_plugins(local)
+
+    meta, _ = local.get("mixer", "gated_deltanet")
+    assert meta.state_scaling == "O(1)"
+    assert meta.kernel_reqs == ("flash-linear-attention",)
+
+    cfg = {"d_model": 32, "n_heads": 4, "bias": False}
+    model = GatedDeltaNetMixer(**cfg)
+    actual_params = sum(p.numel() for p in model.parameters())
+    est = local.get_estimator("mixer", "gated_deltanet")
+    assert est is not None
+
+    hint_bf16 = est(cfg, "bf16")
+    hint_fp32 = est(cfg, "fp32")
+    expected_fixed_state = float(4 * 8 * 8 * 4)
+    assert hint_bf16.state_bytes_per_token == 0.0
+    assert hint_bf16.fixed_state_bytes == expected_fixed_state
+    assert hint_fp32.fixed_state_bytes == expected_fixed_state
+    assert hint_bf16.param_count == float(actual_params)
+
+    graph = _make_single_mixer_graph(
+        "gated_deltanet", cfg, precision="bf16", max_seq_len=32768
+    )
+    err_8k, est_8k = validate_graph_with_estimate(
+        graph, _make_profile(8192), mode="decode", registry=local
+    )
+    err_32k, est_32k = validate_graph_with_estimate(
+        graph, _make_profile(32768), mode="decode", registry=local
+    )
+    assert err_8k == [] and err_32k == []
+    assert est_8k is not None and est_32k is not None
+    assert est_8k.state_mib == est_32k.state_mib
+    assert est_8k.state_mib == pytest.approx(expected_fixed_state / MIB)
+
+    # Verify explicit head_dim != d_model // n_heads and bias=True.
+    cfg_custom = {"d_model": 32, "n_heads": 4, "head_dim": 12, "bias": True}
+    custom_params = sum(p.numel() for p in GatedDeltaNetMixer(**cfg_custom).parameters())
+    custom_hint = est(cfg_custom, "bf16")
+    assert custom_hint.param_count == float(custom_params)
+    assert custom_hint.fixed_state_bytes == float(4 * 12 * 12 * 4)
+    assert custom_hint.state_bytes_per_token == 0.0
+
+    # CoreState compatibility.
+    x = torch.randn(3, 10, 32)
+    _, d_state = model(x, None, ExecContext(mode="decode", seq_len=10))
+    cs = CoreState()
+    cs.set_node_state("gd", d_state)
+    assert cs.memory_bytes() == int(3 * expected_fixed_state)
+    assert cs.slice_batch(slice(0, 2)).node_state("gd").shape == (2, 4, 8, 8)
+    assert cs.detach().node_state("gd").requires_grad is False
