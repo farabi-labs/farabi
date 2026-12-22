@@ -34,7 +34,7 @@ def _make_cpu_spec(
     encoder = NodeSpec(
         plugin="byte",
         kind="encoder",
-        config={"vocab_size": vocab_size, "d_model": d_model, "max_seq_len": 128},
+        config={"vocab_size": vocab_size, "d_model": d_model, "max_seq_len": 8192},
         precision=precision,
         placement=placement,
     )

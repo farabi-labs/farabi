@@ -366,11 +366,18 @@ def _infer_builtin_hints(node: NodeSpec) -> tuple[float, float] | None:
     if key == ("encoder", "byte"):
         vocab_size = cfg.get("vocab_size", 256)
         d_model = cfg.get("d_model", 256)
-        if not (_is_positive_int(vocab_size) and _is_positive_int(d_model)):
+        max_seq_len = cfg.get("max_seq_len", 8192)
+        if not (
+            _is_positive_int(vocab_size)
+            and _is_positive_int(d_model)
+            and _is_positive_int(max_seq_len)
+        ):
             raise ValueError(
-                f"invalid encoder/byte config for estimation: vocab_size={vocab_size!r}, d_model={d_model!r}"
+                f"invalid encoder/byte config for estimation: "
+                f"vocab_size={vocab_size!r}, d_model={d_model!r}, max_seq_len={max_seq_len!r}"
             )
-        return float(vocab_size * d_model), 0.0
+        # Include the non-persistent sinusoidal pe buffer moved to CUDA at node precision.
+        return float(vocab_size * d_model + max_seq_len * d_model), 0.0
 
     if key == ("mixer", "softmax_attn"):
         d_model = cfg.get("d_model")
@@ -513,6 +520,18 @@ def validate_graph_with_estimate(
         allow_cpu_offload=profile.allow_cpu_offload,
         registry=registry,
     )
+
+    max_seq_len = spec.encoder.config.get("max_seq_len")
+    if (
+        isinstance(max_seq_len, int)
+        and not isinstance(max_seq_len, bool)
+        and max_seq_len > 0
+        and max_seq_len < profile.target_context
+    ):
+        errors.append(
+            f"encoder max_seq_len={max_seq_len} is less than profile {profile.id!r} "
+            f"target_context={profile.target_context}"
+        )
 
     estimator_nodes, hint_errors = _build_estimator_nodes(labeled_nodes, registry=registry)
     errors.extend(hint_errors)

@@ -1,0 +1,12 @@
+# Measured workstation baseline (RTX 5070 Laptop GPU, WSL2).
+# vram_budget_mib applies to total process VRAM (reserved_peak_mib + idle_context_mib).
+id: 8gb-laptop
+vram_total_mib: 8151
+torch_usable_mib: 8123
+idle_context_mib: 550
+vram_budget_mib: 7500
+ram_gb: 15.3
+target_context: 8192
+allow_cpu_offload: true
+num_gpus: 1
+measured: true

@@ -5,6 +5,7 @@ block sees exactly the same data. The last 10% of the file is the validation spl
 """
 
 import argparse
+from importlib.resources import as_file, files
 import math
 import time
 from dataclasses import dataclass
@@ -27,7 +28,7 @@ VAL_FRACTION = 0.1
 VAL_WINDOWS = 64  # fixed validation windows, so val_loss is comparable across runs
 LR = 1e-3
 MAX_GPU_MINUTES = 6 * 60  # no single GPU job over 6 hours without the owner's approval
-DEFAULT_PROFILE_PATH = Path(__file__).resolve().parents[3] / "profiles" / "8gb-laptop.yaml"
+DEFAULT_PROFILE_RESOURCE = files("farabi.profiles").joinpath("builtins", "8gb-laptop.yaml")
 
 
 @dataclass
@@ -78,7 +79,8 @@ def train_micro(cfg: MicroConfig, card_path: Path | None) -> MicroResult:
             precision=precision,
             placement=placement,
         )
-        profile = load_profile(DEFAULT_PROFILE_PATH)
+        with as_file(DEFAULT_PROFILE_RESOURCE) as profile_path:
+            profile = load_profile(profile_path)
         scratch_cfg = ScratchConfig(
             seq_len=cfg.seq_len,
             batch_size=cfg.batch_size,

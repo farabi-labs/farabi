@@ -121,7 +121,7 @@ def build_baseline_graph_spec(
                 "d_model": d_model,
                 "n_heads": n_heads,
                 "n_kv_heads": n_heads,
-                "bias": False,
+                "bias": True,
             },
             precision=precision,  # type: ignore[arg-type]
             placement=placement,  # type: ignore[arg-type]

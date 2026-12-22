@@ -225,6 +225,33 @@ def test_sequential_schedule_passes_per_node_state() -> None:
     assert torch.allclose(full_out, inc_out, atol=1e-5, rtol=1e-5)
 
 
+def test_sequential_schedule_repeated_stateful_node_keeps_kv_parity() -> None:
+    torch.manual_seed(7)
+    nodes = torch.nn.ModuleDict(
+        {
+            "attn_0": SoftmaxAttention(d_model=32, n_heads=4, n_kv_heads=2),
+            "mlp_0": DenseMLP(d_model=32, expansion=2, activation="gelu"),
+        }
+    )
+    nodes.eval()
+    schedule = SequentialSchedule(steps=["attn_0", "mlp_0", "attn_0", "mlp_0"])
+
+    x = torch.randn(2, 9, 32)
+    full_out, _ = schedule.forward_nodes(
+        nodes, x, None, ExecContext(mode="eval", seq_len=9)
+    )
+
+    state = CoreState()
+    out_a, state = schedule.forward_nodes(
+        nodes, x[:, :4], state, ExecContext(mode="decode", seq_len=4)
+    )
+    out_b, state = schedule.forward_nodes(
+        nodes, x[:, 4:], state, ExecContext(mode="decode", seq_len=5)
+    )
+    inc_out = torch.cat([out_a, out_b], dim=1)
+    assert torch.allclose(full_out, inc_out, atol=1e-5, rtol=1e-5)
+
+
 def test_register_builtin_plugins_idempotent() -> None:
     register_builtin_plugins()
     register_builtin_plugins()

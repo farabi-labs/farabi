@@ -42,7 +42,7 @@ def _make_tiny_spec(
     encoder = NodeSpec(
         plugin="byte",
         kind="encoder",
-        config={"vocab_size": vocab_size, "d_model": d_model, "max_seq_len": 128},
+        config={"vocab_size": vocab_size, "d_model": d_model, "max_seq_len": 8192},
         precision=precision,
         placement=placement,
     )
@@ -447,11 +447,23 @@ def test_baseline_graph_estimates_nonzero_weights_and_state() -> None:
     assert estimate.weights_mib > 0.0
     assert estimate.state_mib > 0.0
 
-    # Inferred parameter count should match actual instantiated ModularModel distinct params.
+    # Inferred weights match distinct params plus the non-persistent ByteEncoder pe buffer.
     model = build_model(spec, mode="eval", registry=registry, profile=profile)
     distinct = model.count_params()["distinct"]
-    expected_weights_mib = (distinct * 2.0) / (1024 * 1024)
+    pe_elements = spec.encoder.config["max_seq_len"] * spec.encoder.config["d_model"]
+    expected_weights_mib = ((distinct + pe_elements) * 2.0) / (1024 * 1024)
     assert estimate.weights_mib == pytest.approx(expected_weights_mib, rel=1e-6)
+
+
+def test_validate_graph_rejects_encoder_max_seq_len_below_target_context() -> None:
+    from farabi.core.graph import validate_graph_with_estimate
+
+    spec = load_graph_spec(BASELINE_YAML)
+    profile_16gb = load_profile(Path(__file__).resolve().parents[2] / "profiles" / "16gb-consumer.yaml")
+    registry = _fresh_registry()
+
+    errors, _ = validate_graph_with_estimate(spec, profile_16gb, mode="eval", registry=registry)
+    assert any("max_seq_len" in e and "target_context" in e for e in errors)
 
 
 def test_unhinted_large_cuda_graph_fails_vram_budget() -> None:
@@ -702,3 +714,22 @@ def test_modular_model_rejects_state_in_non_decode_mode() -> None:
     for bad_mode in ("eval", "train"):
         with pytest.raises(ValueError, match="decode"):
             model(tokens, state=CoreState(), ctx=ExecContext(mode=bad_mode, seq_len=4))
+
+
+def test_micro_bridge_param_count_matches_microlm_and_uses_package_profile() -> None:
+    from importlib.resources import as_file
+
+    from farabi.micro.blocks import MicroLM, build_baseline_graph_spec, count_params
+    from farabi.micro.train import DEFAULT_PROFILE_RESOURCE
+
+    with as_file(DEFAULT_PROFILE_RESOURCE) as path:
+        profile = load_profile(path)
+    assert profile.id == "8gb-laptop"
+
+    lm_1 = MicroLM(256, 64, 2, 4, "baseline", loops=1)
+    lm_2 = MicroLM(256, 64, 2, 4, "baseline", loops=2)
+    spec = build_baseline_graph_spec(
+        vocab=256, d_model=64, n_layers=2, n_heads=4, precision="fp32", placement="cpu"
+    )
+    model = build_model(spec, mode="eval", registry=_fresh_registry(), profile=profile)
+    assert model.count_params()["distinct"] == count_params(lm_1) == count_params(lm_2)
