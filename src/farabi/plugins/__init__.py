@@ -10,6 +10,8 @@ from farabi.core.registry import REGISTRY, NodeMemoryEstimator, NodeMemoryHint, 
 from farabi.plugins.channels.mlp import DenseMLP
 from farabi.plugins.depth.sequential import SequentialSchedule
 from farabi.plugins.encoders.byte import ByteEncoder
+from farabi.plugins.mixers.causal_conv import CausalConv1dMixer
+from farabi.plugins.mixers.sliding_attn import SlidingWindowAttention
 from farabi.plugins.mixers.softmax_attn import SoftmaxAttention
 from farabi.plugins.readouts.lm_head import LMHead
 from farabi.profiles import BYTES_PER_PARAM
@@ -17,6 +19,10 @@ from farabi.profiles import BYTES_PER_PARAM
 
 def _is_positive_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+def _is_non_negative_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
 
 
 def _estimate_byte(cfg: Mapping[str, Any], precision: str) -> NodeMemoryHint:
@@ -62,6 +68,74 @@ def _estimate_softmax_attn(cfg: Mapping[str, Any], precision: str) -> NodeMemory
     elem_bytes = BYTES_PER_PARAM.get(prec, 0.0)
     state_bpt = 2.0 * kv_heads * head_dim * elem_bytes
     return NodeMemoryHint(param_count=float(params), state_bytes_per_token=state_bpt)
+
+
+def _estimate_causal_conv(cfg: Mapping[str, Any], precision: str) -> NodeMemoryHint:
+    d_model = cfg.get("d_model")
+    kernel_size = cfg.get("kernel_size", 4)
+    expansion = cfg.get("expansion", 2)
+    bias = bool(cfg.get("bias", True))
+    if not (
+        _is_positive_int(d_model)
+        and _is_positive_int(kernel_size)
+        and _is_positive_int(expansion)
+    ):
+        raise ValueError(
+            f"invalid mixer/causal_conv config for estimation: "
+            f"d_model={d_model!r}, kernel_size={kernel_size!r}, expansion={expansion!r}"
+        )
+    inner_dim = d_model * expansion
+    params = 2 * d_model + 3 * d_model * inner_dim + inner_dim * kernel_size
+    if bias:
+        params += 3 * inner_dim + d_model
+    prec = precision.strip() if isinstance(precision, str) else ""
+    elem_bytes = BYTES_PER_PARAM.get(prec, 0.0)
+    fixed_state_bytes = float(inner_dim * (kernel_size - 1) * elem_bytes)
+    return NodeMemoryHint(
+        param_count=float(params),
+        state_bytes_per_token=0.0,
+        fixed_state_bytes=fixed_state_bytes,
+    )
+
+
+def _estimate_sliding_attn(cfg: Mapping[str, Any], precision: str) -> NodeMemoryHint:
+    d_model = cfg.get("d_model")
+    n_heads = cfg.get("n_heads")
+    n_kv_heads = cfg.get("n_kv_heads")
+    kv_heads = n_heads if n_kv_heads is None else n_kv_heads
+    window_size = cfg.get("window_size", 128)
+    sink_tokens = cfg.get("sink_tokens", 4)
+    bias = bool(cfg.get("bias", True))
+    if not (
+        _is_positive_int(d_model)
+        and _is_positive_int(n_heads)
+        and _is_positive_int(kv_heads)
+        and _is_positive_int(window_size)
+        and _is_non_negative_int(sink_tokens)
+    ):
+        raise ValueError(
+            f"invalid mixer/sliding_attn config for estimation: "
+            f"d_model={d_model!r}, n_heads={n_heads!r}, n_kv_heads={kv_heads!r}, "
+            f"window_size={window_size!r}, sink_tokens={sink_tokens!r}"
+        )
+    if d_model % n_heads != 0:
+        raise ValueError(f"d_model={d_model} must be divisible by n_heads={n_heads}")
+    if n_heads % kv_heads != 0:
+        raise ValueError(f"n_heads={n_heads} must be divisible by n_kv_heads={kv_heads}")
+    head_dim = d_model // n_heads
+    q_out = n_heads * head_dim
+    kv_out = kv_heads * head_dim
+    params = 2 * d_model + d_model * q_out + 2 * d_model * kv_out + q_out * d_model
+    if bias:
+        params += q_out + 2 * kv_out + d_model
+    prec = precision.strip() if isinstance(precision, str) else ""
+    elem_bytes = BYTES_PER_PARAM.get(prec, 0.0)
+    fixed_state_bytes = 2.0 * (sink_tokens + window_size) * kv_heads * head_dim * elem_bytes
+    return NodeMemoryHint(
+        param_count=float(params),
+        state_bytes_per_token=0.0,
+        fixed_state_bytes=fixed_state_bytes,
+    )
 
 
 def _estimate_mlp(cfg: Mapping[str, Any], precision: str) -> NodeMemoryHint:
@@ -132,6 +206,32 @@ _BUILTIN_PLUGINS: tuple[tuple[PluginMeta, Callable[..., Any], NodeMemoryEstimato
     ),
     (
         PluginMeta(
+            name="causal_conv",
+            kind="mixer",
+            version="0.1.0",
+            state_scaling="O(W)",
+            supported_precisions=("fp32", "bf16"),
+            kernel_reqs=("causal_conv1d",),
+            capabilities=("causal", "depthwise_conv", "ring_buffer", "gated"),
+        ),
+        CausalConv1dMixer,
+        _estimate_causal_conv,
+    ),
+    (
+        PluginMeta(
+            name="sliding_attn",
+            kind="mixer",
+            version="0.1.0",
+            state_scaling="O(W)",
+            supported_precisions=("fp32", "bf16"),
+            kernel_reqs=(),
+            capabilities=("causal", "gqa", "sliding_window", "sink_tokens"),
+        ),
+        SlidingWindowAttention,
+        _estimate_sliding_attn,
+    ),
+    (
+        PluginMeta(
             name="mlp",
             kind="channel",
             version="0.1.0",
@@ -184,9 +284,11 @@ def register_builtin_plugins(registry: PluginRegistry = REGISTRY) -> PluginRegis
 
 __all__ = [
     "ByteEncoder",
+    "CausalConv1dMixer",
     "DenseMLP",
     "LMHead",
     "SequentialSchedule",
+    "SlidingWindowAttention",
     "SoftmaxAttention",
     "register_builtin_plugins",
 ]

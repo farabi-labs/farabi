@@ -1,0 +1,356 @@
+"""Tests for dual-mode non-attention sequence mixers: causal_conv and sliding_attn."""
+
+from __future__ import annotations
+
+import pytest
+import torch
+import torch.nn.functional as F
+
+from farabi.core.contracts import ExecContext
+from farabi.core.graph import GraphSpec, NodeSpec, validate_graph_with_estimate
+from farabi.core.registry import PluginRegistry
+from farabi.core.state import CoreState
+from farabi.plugins import register_builtin_plugins
+from farabi.plugins.mixers.causal_conv import CausalConv1dMixer
+from farabi.plugins.mixers.sliding_attn import SlidingWindowAttention
+from farabi.profiles import HardwareProfile
+from farabi.profiles.estimate import MIB
+
+
+def _manual_sink_window_attention(
+    mixer: SlidingWindowAttention,
+    x: torch.Tensor,
+) -> torch.Tensor:
+    """Independent reference implementation of pre-norm causal sink+window GQA."""
+    bsz, seq_len, _ = x.shape
+    h = mixer.norm(x)
+    q = mixer.q_proj(h).view(bsz, seq_len, mixer.n_heads, mixer.head_dim).transpose(1, 2)
+    k = mixer.k_proj(h).view(bsz, seq_len, mixer.n_kv_heads, mixer.head_dim).transpose(1, 2)
+    v = mixer.v_proj(h).view(bsz, seq_len, mixer.n_kv_heads, mixer.head_dim).transpose(1, 2)
+    if mixer.n_rep > 1:
+        k = k.repeat_interleave(mixer.n_rep, dim=1)
+        v = v.repeat_interleave(mixer.n_rep, dim=1)
+
+    q_pos = torch.arange(seq_len, device=x.device).unsqueeze(1)
+    k_pos = torch.arange(seq_len, device=x.device).unsqueeze(0)
+    mask = (k_pos <= q_pos) & (
+        (k_pos < mixer.sink_tokens) | ((q_pos - k_pos) < mixer.window_size)
+    )
+
+    attn_out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, is_causal=False)
+    attn_out = attn_out.transpose(1, 2).contiguous().view(bsz, seq_len, mixer.d_model)
+    return x + mixer.o_proj(attn_out)
+
+
+def _make_single_mixer_graph(
+    plugin: str,
+    mixer_cfg: dict,
+    *,
+    precision: str = "bf16",
+    max_seq_len: int = 16384,
+) -> GraphSpec:
+    return GraphSpec(
+        schema_version=1,
+        id=f"test-{plugin}",
+        description="test graph",
+        license="MIT",
+        origin="scratch",
+        target_profile="test-gpu",
+        encoder=NodeSpec(
+            plugin="byte",
+            kind="encoder",
+            config={"vocab_size": 256, "d_model": 32, "max_seq_len": max_seq_len},
+            precision=precision,  # type: ignore[arg-type]
+            placement="cuda:0",
+        ),
+        nodes={
+            "mix_0": NodeSpec(
+                plugin=plugin,
+                kind="mixer",
+                config=mixer_cfg,
+                precision=precision,  # type: ignore[arg-type]
+                placement="cuda:0",
+            )
+        },
+        depth_schedule={"plugin": "sequential", "kind": "depth", "steps": ["mix_0"]},
+        memory=None,
+        readouts={
+            "lm": NodeSpec(
+                plugin="lm_head",
+                kind="readout",
+                config={"d_model": 32, "vocab_size": 256},
+                precision=precision,  # type: ignore[arg-type]
+                placement="cuda:0",
+            )
+        },
+    )
+
+
+def _make_profile(target_context: int) -> HardwareProfile:
+    return HardwareProfile(
+        id=f"test-{target_context}",
+        vram_total_mib=8192,
+        torch_usable_mib=7680,
+        idle_context_mib=256,
+        vram_budget_mib=7168,
+        ram_gb=32.0,
+        target_context=target_context,
+        allow_cpu_offload=False,
+    )
+
+
+def test_causal_conv_full_vs_incremental_and_chunked_parity() -> None:
+    torch.manual_seed(0)
+    mixer = CausalConv1dMixer(d_model=32, kernel_size=4, expansion=2, bias=True)
+    mixer.eval()
+
+    x = torch.randn(2, 17, 32)
+    full_out, full_state = mixer(x, None, ExecContext(mode="eval", seq_len=17, causal=True))
+    assert full_state is None
+    assert full_out.shape == (2, 17, 32)
+
+    out_prefill, state = mixer(x[:, :5], None, ExecContext(mode="decode", seq_len=5, causal=True))
+    assert state is not None
+    assert state.shape == (2, 64, 3)
+
+    out_chunk, state = mixer(x[:, 5:9], state, ExecContext(mode="decode", seq_len=4, causal=True))
+    assert state is not None
+    assert state.shape == (2, 64, 3)
+
+    outputs = [out_prefill, out_chunk]
+    step_ctx = ExecContext(mode="decode", seq_len=1, causal=True)
+    for t in range(9, 17):
+        out_t, state = mixer(x[:, t : t + 1], state, step_ctx)
+        assert state is not None
+        assert state.shape == (2, 64, 3)
+        outputs.append(out_t)
+
+    inc_out = torch.cat(outputs, dim=1)
+    assert torch.allclose(full_out, inc_out, atol=1e-5, rtol=1e-5)
+
+    # kernel_size=1 requires no ring buffer state even in decode mode.
+    mixer_k1 = CausalConv1dMixer(d_model=32, kernel_size=1, expansion=2, bias=False)
+    mixer_k1.eval()
+    k1_full, k1_fs = mixer_k1(x, None, ExecContext(mode="eval", seq_len=17))
+    k1_a, k1_sa = mixer_k1(x[:, :6], None, ExecContext(mode="decode", seq_len=6))
+    k1_b, k1_sb = mixer_k1(x[:, 6:], k1_sa, ExecContext(mode="decode", seq_len=11))
+    assert k1_fs is None and k1_sa is None and k1_sb is None
+    assert torch.allclose(k1_full, torch.cat([k1_a, k1_b], dim=1), atol=1e-5, rtol=1e-5)
+
+
+def test_causal_conv_backward_finite_grads() -> None:
+    torch.manual_seed(1)
+    mixer = CausalConv1dMixer(d_model=32, kernel_size=4, expansion=2, bias=True)
+    assert mixer.backend == "torch-fallback"
+
+    x = torch.randn(2, 11, 32, requires_grad=True)
+    out, state = mixer(x, None, ExecContext(mode="train", seq_len=11, causal=True))
+    assert state is None
+    loss = out.pow(2).mean()
+    loss.backward()
+
+    assert x.grad is not None and torch.isfinite(x.grad).all()
+    assert x.grad.abs().sum().item() > 0.0
+    for name, param in mixer.named_parameters():
+        assert param.grad is not None, f"Missing grad for {name}"
+        assert torch.isfinite(param.grad).all(), f"Non-finite grad for {name}"
+        assert param.grad.abs().sum().item() > 0.0, f"Zero grad for {name}"
+
+
+def test_sliding_attn_evicts_middle_and_keeps_sinks_plus_window() -> None:
+    torch.manual_seed(2)
+    mixer = SlidingWindowAttention(
+        d_model=32, n_heads=4, n_kv_heads=2, window_size=6, sink_tokens=2, bias=True
+    )
+    mixer.eval()
+
+    x = torch.randn(2, 20, 32)
+    ref_out = _manual_sink_window_attention(mixer, x)
+    full_out, full_state = mixer(x, None, ExecContext(mode="eval", seq_len=20, causal=True))
+    assert full_state is None
+    assert torch.allclose(full_out, ref_out, atol=1e-5, rtol=1e-5)
+
+    state = None
+    step_ctx = ExecContext(mode="decode", seq_len=1, causal=True)
+    outs = []
+    for t in range(20):
+        out_t, state = mixer(x[:, t : t + 1], state, step_ctx)
+        assert state is not None
+        k_cache, v_cache, seen = state
+        assert k_cache.size(2) <= 8
+        assert v_cache.size(2) <= 8
+        assert seen == t + 1
+        outs.append(out_t)
+
+    inc_out = torch.cat(outs, dim=1)
+    assert torch.allclose(inc_out, ref_out, atol=1e-5, rtol=1e-5)
+    assert state is not None
+    assert state[0].size(2) == 8
+    assert state[1].size(2) == 8
+
+
+def test_sliding_attn_chunked_decode_no_sinks_and_backward() -> None:
+    torch.manual_seed(3)
+    mixer = SlidingWindowAttention(
+        d_model=32, n_heads=4, n_kv_heads=2, window_size=6, sink_tokens=2, bias=True
+    )
+    mixer.eval()
+    x = torch.randn(2, 20, 32)
+    ref_out = _manual_sink_window_attention(mixer, x)
+
+    # Arbitrary chunk sizes crossing the eviction threshold (including chunk > window_size).
+    state = None
+    chunks = []
+    for start, end in ((0, 3), (3, 10), (10, 14), (14, 20)):
+        out_c, state = mixer(
+            x[:, start:end], state, ExecContext(mode="decode", seq_len=end - start, causal=True)
+        )
+        assert state is not None
+        assert state[0].size(2) <= 8
+        assert state[2] == end
+        chunks.append(out_c)
+
+    assert torch.allclose(torch.cat(chunks, dim=1), ref_out, atol=1e-5, rtol=1e-5)
+
+    # sink_tokens=0 (pure sliding window) and bias=False.
+    no_sink = SlidingWindowAttention(
+        d_model=32, n_heads=4, n_kv_heads=4, window_size=5, sink_tokens=0, bias=False
+    )
+    no_sink.eval()
+    ref_no_sink = _manual_sink_window_attention(no_sink, x)
+    s_ns = None
+    ns_chunks = []
+    for start, end in ((0, 4), (4, 9), (9, 20)):
+        out_c, s_ns = no_sink(
+            x[:, start:end], s_ns, ExecContext(mode="decode", seq_len=end - start, causal=True)
+        )
+        assert s_ns is not None
+        assert s_ns[0].size(2) <= 5
+        ns_chunks.append(out_c)
+    assert torch.allclose(torch.cat(ns_chunks, dim=1), ref_no_sink, atol=1e-5, rtol=1e-5)
+
+    # Backward with state=None produces finite non-zero gradients.
+    mixer.train()
+    x_grad = torch.randn(2, 12, 32, requires_grad=True)
+    out, st = mixer(x_grad, None, ExecContext(mode="train", seq_len=12, causal=True))
+    assert st is None
+    out.pow(2).mean().backward()
+    assert x_grad.grad is not None and torch.isfinite(x_grad.grad).all()
+    for name, param in mixer.named_parameters():
+        assert param.grad is not None, f"Missing grad for {name}"
+        assert torch.isfinite(param.grad).all(), f"Non-finite grad for {name}"
+        assert param.grad.abs().sum().item() > 0.0, f"Zero grad for {name}"
+
+
+def test_sliding_attn_and_causal_conv_estimators_scale_o_w_not_o_t() -> None:
+    local = PluginRegistry()
+    register_builtin_plugins(local)
+
+    conv_cfg = {"d_model": 32, "kernel_size": 4, "expansion": 2, "bias": True}
+    conv_model = CausalConv1dMixer(**conv_cfg)
+    conv_actual_params = sum(p.numel() for p in conv_model.parameters())
+    conv_est = local.get_estimator("mixer", "causal_conv")
+    assert conv_est is not None
+    conv_hint_bf16 = conv_est(conv_cfg, "bf16")
+    assert conv_hint_bf16.state_bytes_per_token == 0.0
+    assert conv_hint_bf16.param_count == float(conv_actual_params)
+    assert conv_hint_bf16.fixed_state_bytes == float(64 * 3 * 2.0)
+
+    conv_graph = _make_single_mixer_graph("causal_conv", conv_cfg, precision="bf16")
+    err_8k, est_8k = validate_graph_with_estimate(
+        conv_graph, _make_profile(8192), mode="decode", registry=local
+    )
+    err_16k, est_16k = validate_graph_with_estimate(
+        conv_graph, _make_profile(16384), mode="decode", registry=local
+    )
+    assert err_8k == [] and err_16k == []
+    assert est_8k is not None and est_16k is not None
+    assert est_8k.state_mib == est_16k.state_mib
+    assert est_8k.state_mib == pytest.approx((64 * 3 * 2.0) / MIB)
+
+    attn_cfg = {
+        "d_model": 32,
+        "n_heads": 4,
+        "n_kv_heads": 2,
+        "window_size": 128,
+        "sink_tokens": 4,
+        "bias": True,
+    }
+    attn_model = SlidingWindowAttention(**attn_cfg)
+    attn_actual_params = sum(p.numel() for p in attn_model.parameters())
+    attn_est = local.get_estimator("mixer", "sliding_attn")
+    assert attn_est is not None
+    attn_hint_fp32 = attn_est(attn_cfg, "fp32")
+    assert attn_hint_fp32.state_bytes_per_token == 0.0
+    assert attn_hint_fp32.param_count == float(attn_actual_params)
+    expected_attn_fixed_fp32 = 2.0 * (4 + 128) * 2 * 8 * 4.0
+    assert attn_hint_fp32.fixed_state_bytes == expected_attn_fixed_fp32
+
+    attn_graph = _make_single_mixer_graph("sliding_attn", attn_cfg, precision="fp32")
+    err_8k, est_8k = validate_graph_with_estimate(
+        attn_graph, _make_profile(8192), mode="decode", registry=local
+    )
+    err_16k, est_16k = validate_graph_with_estimate(
+        attn_graph, _make_profile(16384), mode="decode", registry=local
+    )
+    assert err_8k == [] and err_16k == []
+    assert est_8k is not None and est_16k is not None
+    assert est_8k.state_mib == est_16k.state_mib
+    assert est_8k.state_mib == pytest.approx(expected_attn_fixed_fp32 / MIB)
+
+    # Verify bias=False and kernel_size=1 exact param/state counts.
+    conv_k1_cfg = {"d_model": 32, "kernel_size": 1, "expansion": 3, "bias": False}
+    conv_k1_params = sum(p.numel() for p in CausalConv1dMixer(**conv_k1_cfg).parameters())
+    conv_k1_hint = conv_est(conv_k1_cfg, "fp32")
+    assert conv_k1_hint.param_count == float(conv_k1_params)
+    assert conv_k1_hint.fixed_state_bytes == 0.0
+    assert conv_k1_hint.state_bytes_per_token == 0.0
+
+    attn_nb_cfg = {
+        "d_model": 32,
+        "n_heads": 4,
+        "n_kv_heads": 2,
+        "window_size": 16,
+        "sink_tokens": 0,
+        "bias": False,
+    }
+    attn_nb_params = sum(p.numel() for p in SlidingWindowAttention(**attn_nb_cfg).parameters())
+    attn_nb_hint = attn_est(attn_nb_cfg, "bf16")
+    assert attn_nb_hint.param_count == float(attn_nb_params)
+    assert attn_nb_hint.fixed_state_bytes == 2.0 * 16 * 2 * 8 * 2.0
+
+
+def test_non_attn_mixers_registry_metadata_core_state_and_errors() -> None:
+    local = PluginRegistry()
+    register_builtin_plugins(local)
+    register_builtin_plugins(local)
+
+    conv_meta, _ = local.get("mixer", "causal_conv")
+    assert conv_meta.state_scaling == "O(W)"
+    assert conv_meta.kernel_reqs == ("causal_conv1d",)
+
+    attn_meta, _ = local.get("mixer", "sliding_attn")
+    assert attn_meta.state_scaling == "O(W)"
+    assert attn_meta.kernel_reqs == ()
+
+    # CoreState compatibility (memory_bytes, detach, slice_batch).
+    conv = CausalConv1dMixer(d_model=16, kernel_size=4)
+    attn = SlidingWindowAttention(d_model=16, n_heads=4, n_kv_heads=2, window_size=4, sink_tokens=2)
+    x = torch.randn(3, 10, 16)
+    _, c_state = conv(x, None, ExecContext(mode="decode", seq_len=10))
+    _, a_state = attn(x, None, ExecContext(mode="decode", seq_len=10))
+    cs = CoreState()
+    cs.set_node_state("c", c_state)
+    cs.set_node_state("a", a_state)
+    assert cs.memory_bytes() > 0
+    sliced = cs.slice_batch(slice(0, 2))
+    assert sliced.node_state("c").shape[0] == 2
+    assert sliced.node_state("a")[0].shape[0] == 2
+    assert sliced.node_state("a")[2] == 10
+    assert cs.detach().node_state("a")[0].requires_grad is False
+
+    # Invalid causal=False rejected loudly.
+    with pytest.raises(ValueError, match="causal"):
+        conv(x, None, ExecContext(mode="eval", seq_len=10, causal=False))
+    with pytest.raises(ValueError, match="causal"):
+        attn(x, None, ExecContext(mode="eval", seq_len=10, causal=False))

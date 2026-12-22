@@ -285,8 +285,11 @@ def test_register_builtin_plugins_idempotent() -> None:
 
     local = PluginRegistry()
     register_builtin_plugins(local)
+    first_keys = {(entry["kind"], entry["name"]) for entry in local.describe()}
     register_builtin_plugins(local)
-    assert {(entry["kind"], entry["name"]) for entry in local.describe()} == expected
+    second_keys = {(entry["kind"], entry["name"]) for entry in local.describe()}
+    assert second_keys == first_keys
+    assert expected.issubset(second_keys)
 
     _, attn_factory = local.get("mixer", "softmax_attn")
     assert isinstance(attn_factory(d_model=32, n_heads=4, n_kv_heads=2), SoftmaxAttention)
