@@ -152,27 +152,35 @@ def _run_suite(
     transcripts = []
     for task, seed in items:
         before = len(gen.records)
-        score = float(run_task(gen, task, seed).success)
+        task_run = run_task(gen, task, seed)
+        score = float(task_run.success)
         calls = gen.records[before:]
         scores.append(score)
-        turns = [
-            {
+        turns = []
+        for idx, c in enumerate(calls):
+            tool_results = (
+                task_run.turn_events[idx]["tool_results"]
+                if idx < len(task_run.turn_events)
+                else []
+            )
+            turns.append({
                 "raw_text": c["raw_text"],
                 "parsed_calls": _serialize_calls(c["parsed_calls"]),
+                "tool_results": tool_results,
                 "malformed": c["malformed"],
                 "n_tokens": c["n_tokens"],
                 "seconds": c["seconds"],
-            }
-            for c in calls
-        ]
+            })
         all_calls = [pc for t in turns for pc in t["parsed_calls"]]
+        tool_errors = [tr for t in turns for tr in t["tool_results"] if tr.get("is_error")]
         transcripts.append({
             "suite": "sandbox",
             "id": f"{task.id}:seed={seed}",
             "raw_text": calls[-1]["raw_text"] if calls else "",
             "parsed_calls": all_calls,
+            "tool_errors": tool_errors,
             "turns": turns,
-            "malformed": any(c["malformed"] for c in calls),
+            "malformed": any(c["malformed"] for c in calls) or task_run.malformed_calls > 0,
             "n_tokens": sum(c["n_tokens"] for c in calls),
             "seconds": sum(c["seconds"] for c in calls),
             "score": score,

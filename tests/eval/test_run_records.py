@@ -107,17 +107,31 @@ def test_save_report_writes_provenance_submetrics_and_transcripts(tmp_path, monk
 def test_sandbox_transcript_preserves_turns_and_parsed_calls(tmp_path, monkeypatch):
     monkeypatch.setattr(run_mod, "LOCK_PATH", tmp_path / "gpu.lock")
     script = [
-        '<tool_call>{"name":"list_files","arguments":{}}</tool_call>',
+        '<tool_call>{"name":"list_files","arguments":{}}</tool_call>'
+        '<tool_call>{"name":"bogus_tool","arguments":{}}</tool_call>',
         "Done",
         "Done",
     ]
     report = run_eval(lambda: FakeGenerator(script), ["sandbox"], "dev", False, None, TINY)
-    turns = report.transcripts["sandbox"][0]["turns"]
+    row = report.transcripts["sandbox"][0]
+    turns = row["turns"]
     assert len(turns) == 2
-    assert turns[0]["parsed_calls"] == [{"name": "list_files", "arguments": {}}]
+    assert turns[0]["parsed_calls"] == [
+        {"name": "list_files", "arguments": {}},
+        {"name": "bogus_tool", "arguments": {}},
+    ]
+    assert len(turns[0]["tool_results"]) == 2
+    assert turns[0]["tool_results"][0]["name"] == "list_files"
+    assert turns[0]["tool_results"][0]["is_error"] is False
+    assert turns[0]["tool_results"][1]["name"] == "bogus_tool"
+    assert turns[0]["tool_results"][1]["is_error"] is True
+    assert "unknown tool" in turns[0]["tool_results"][1]["content"]
+    assert len(row["tool_errors"]) == 1
+    assert row["malformed"] is True
     assert turns[1]["raw_text"] == "Done"
-    assert report.transcripts["sandbox"][0]["parsed_calls"] == [
-        {"name": "list_files", "arguments": {}}
+    assert row["parsed_calls"] == [
+        {"name": "list_files", "arguments": {}},
+        {"name": "bogus_tool", "arguments": {}},
     ]
 
 
