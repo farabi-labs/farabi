@@ -92,40 +92,46 @@ class GatedDeltaNetMixer(nn.Module):
             s_state = torch.zeros(expected_state_shape, device=x.device, dtype=torch.float32)
 
         h = self.norm(x)
-        q = (
-            self.q_proj(h)
-            .view(bsz, seq_len, self.n_heads, self.head_dim)
-            .to(dtype=torch.float32)
-        )
-        k = (
-            self.k_proj(h)
-            .view(bsz, seq_len, self.n_heads, self.head_dim)
-            .to(dtype=torch.float32)
-        )
-        v = (
-            self.v_proj(h)
-            .view(bsz, seq_len, self.n_heads, self.head_dim)
-            .to(dtype=torch.float32)
-        )
-        q = F.normalize(q, p=2, dim=-1, eps=1e-6)
-        k = F.normalize(k, p=2, dim=-1, eps=1e-6)
-        alpha = torch.sigmoid(self.g_proj(h).to(dtype=torch.float32)).unsqueeze(-1).unsqueeze(-1)
-        beta = torch.sigmoid(self.b_proj(h).to(dtype=torch.float32)).unsqueeze(-1).unsqueeze(-1)
+        q_raw = self.q_proj(h)
+        k_raw = self.k_proj(h)
+        v_raw = self.v_proj(h)
+        g_raw = self.g_proj(h)
+        b_raw = self.b_proj(h)
 
         if seq_len == 0:
             y = x.new_empty(bsz, 0, self.inner_dim)
         else:
-            outputs: list[Tensor] = []
-            for t in range(seq_len):
-                q_t = q[:, t]
-                k_t = k[:, t]
-                v_t = v[:, t]
-                s_state = alpha[:, t] * s_state
-                v_pred = (k_t.unsqueeze(-2) @ s_state).squeeze(-2)
-                s_state = s_state + beta[:, t] * torch.einsum("bhk,bhv->bhkv", k_t, v_t - v_pred)
-                y_t = (q_t.unsqueeze(-2) @ s_state).squeeze(-2)
-                outputs.append(y_t)
-            y = torch.stack(outputs, dim=1).reshape(bsz, seq_len, self.inner_dim).to(dtype=x.dtype)
+            with torch.autocast(device_type=x.device.type, enabled=False):
+                q = F.normalize(
+                    q_raw.view(bsz, seq_len, self.n_heads, self.head_dim).to(dtype=torch.float32),
+                    p=2,
+                    dim=-1,
+                    eps=1e-6,
+                )
+                k = F.normalize(
+                    k_raw.view(bsz, seq_len, self.n_heads, self.head_dim).to(dtype=torch.float32),
+                    p=2,
+                    dim=-1,
+                    eps=1e-6,
+                )
+                v = v_raw.view(bsz, seq_len, self.n_heads, self.head_dim).to(dtype=torch.float32)
+                alpha = torch.sigmoid(g_raw.to(dtype=torch.float32)).unsqueeze(-1).unsqueeze(-1)
+                beta = torch.sigmoid(b_raw.to(dtype=torch.float32)).unsqueeze(-1).unsqueeze(-1)
+
+                outputs: list[Tensor] = []
+                for t in range(seq_len):
+                    q_t = q[:, t]
+                    k_t = k[:, t]
+                    v_t = v[:, t]
+                    s_state = alpha[:, t] * s_state
+                    v_pred = (k_t.unsqueeze(-2) @ s_state).squeeze(-2)
+                    s_state = s_state + beta[:, t] * torch.einsum(
+                        "bhk,bhv->bhkv", k_t, v_t - v_pred
+                    )
+                    y_t = (q_t.unsqueeze(-2) @ s_state).squeeze(-2)
+                    outputs.append(y_t)
+                y = torch.stack(outputs, dim=1).reshape(bsz, seq_len, self.inner_dim)
+            y = y.to(dtype=x.dtype)
 
         next_state: Tensor | None = s_state if (state is not None or ctx.mode == "decode") else None
         return x + self.o_proj(y), next_state

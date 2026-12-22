@@ -493,3 +493,110 @@ def test_gated_deltanet_estimator_fixed_o1_state_and_exact_params() -> None:
     assert cs.memory_bytes() == int(3 * expected_fixed_state)
     assert cs.slice_batch(slice(0, 2)).node_state("gd").shape == (2, 4, 8, 8)
     assert cs.detach().node_state("gd").requires_grad is False
+
+
+def _manual_fp32_deltanet_state(
+    mixer: GatedDeltaNetMixer,
+    q_raw: torch.Tensor,
+    k_raw: torch.Tensor,
+    v_raw: torch.Tensor,
+    g_raw: torch.Tensor,
+    b_raw: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    bsz, seq_len, _ = q_raw.shape
+    with torch.autocast(device_type=q_raw.device.type, enabled=False):
+        q = F.normalize(
+            q_raw.view(bsz, seq_len, mixer.n_heads, mixer.head_dim).float(),
+            p=2,
+            dim=-1,
+            eps=1e-6,
+        )
+        k = F.normalize(
+            k_raw.view(bsz, seq_len, mixer.n_heads, mixer.head_dim).float(),
+            p=2,
+            dim=-1,
+            eps=1e-6,
+        )
+        v = v_raw.view(bsz, seq_len, mixer.n_heads, mixer.head_dim).float()
+        alpha = torch.sigmoid(g_raw.float()).unsqueeze(-1).unsqueeze(-1)
+        beta = torch.sigmoid(b_raw.float()).unsqueeze(-1).unsqueeze(-1)
+        s = torch.zeros(
+            bsz, mixer.n_heads, mixer.head_dim, mixer.head_dim, device=q.device, dtype=torch.float32
+        )
+        outs = []
+        for t in range(seq_len):
+            q_t, k_t, v_t = q[:, t], k[:, t], v[:, t]
+            s = alpha[:, t] * s
+            v_pred = (k_t.unsqueeze(-2) @ s).squeeze(-2)
+            s = s + beta[:, t] * torch.einsum("bhk,bhv->bhkv", k_t, v_t - v_pred)
+            outs.append((q_t.unsqueeze(-2) @ s).squeeze(-2))
+        y = torch.stack(outs, dim=1).reshape(bsz, seq_len, mixer.inner_dim)
+    return y, s
+
+
+def _check_autocast_fp32_recurrence(device: str) -> None:
+    torch.manual_seed(21)
+    mixer = GatedDeltaNetMixer(d_model=64, n_heads=4, bias=False).to(device)
+    mixer.eval()
+    x = torch.randn(2, 32, 64, device=device, dtype=torch.float32)
+
+    captured: dict[str, torch.Tensor] = {}
+    hooks = [
+        getattr(mixer, name).register_forward_hook(
+            lambda _m, _inp, out, key=name: captured.__setitem__(key, out)
+        )
+        for name in ("q_proj", "k_proj", "v_proj", "g_proj", "b_proj")
+    ]
+    try:
+        with torch.no_grad(), torch.autocast(device_type=device, dtype=torch.bfloat16):
+            out, state = mixer(x, None, ExecContext(mode="decode", seq_len=32, causal=True))
+    finally:
+        for h in hooks:
+            h.remove()
+
+    assert out.dtype == x.dtype
+    assert state is not None and state.dtype == torch.float32
+
+    _ref_y, ref_state = _manual_fp32_deltanet_state(
+        mixer,
+        captured["q_proj"],
+        captured["k_proj"],
+        captured["v_proj"],
+        captured["g_proj"],
+        captured["b_proj"],
+    )
+    assert torch.allclose(state, ref_state, atol=1e-6, rtol=1e-6)
+
+
+def test_gated_deltanet_autocast_keeps_recurrence_fp32_cpu() -> None:
+    _check_autocast_fp32_recurrence("cpu")
+
+
+@pytest.mark.gpu
+def test_gated_deltanet_autocast_keeps_recurrence_fp32_cuda() -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA not available")
+    _check_autocast_fp32_recurrence("cuda")
+
+
+def test_gated_deltanet_empty_seq_and_bad_state_shape() -> None:
+    torch.manual_seed(22)
+    mixer = GatedDeltaNetMixer(d_model=32, n_heads=4, bias=False)
+    mixer.eval()
+
+    x_empty = torch.randn(2, 0, 32)
+    out_eval, st_eval = mixer(x_empty, None, ExecContext(mode="eval", seq_len=0, causal=True))
+    assert out_eval.shape == (2, 0, 32)
+    assert st_eval is None
+
+    init_state = torch.randn(2, 4, 8, 8, dtype=torch.float32)
+    out_dec, st_dec = mixer(x_empty, init_state, ExecContext(mode="decode", seq_len=0, causal=True))
+    assert out_dec.shape == (2, 0, 32)
+    assert st_dec is not None and st_dec.dtype == torch.float32
+    assert torch.equal(st_dec, init_state)
+
+    x = torch.randn(2, 4, 32)
+    with pytest.raises(ValueError, match="state shape"):
+        mixer(x, torch.zeros(2, 4, 4, 4), ExecContext(mode="decode", seq_len=4, causal=True))
+    with pytest.raises(ValueError, match="state shape"):
+        mixer(x, torch.zeros(1, 4, 8, 8), ExecContext(mode="decode", seq_len=4, causal=True))
