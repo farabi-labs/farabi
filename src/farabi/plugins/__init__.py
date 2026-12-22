@@ -15,6 +15,7 @@ from farabi.plugins.depth.adaptive_halt import AdaptiveHaltSchedule
 from farabi.plugins.depth.damped_loop import DampedLoopSchedule
 from farabi.plugins.depth.sequential import SequentialSchedule
 from farabi.plugins.encoders.byte import ByteEncoder
+from farabi.plugins.memory.slot_memory import SlotWorkingMemory
 from farabi.plugins.mixers.causal_conv import CausalConv1dMixer
 from farabi.plugins.mixers.gated_deltanet import GatedDeltaNetMixer
 from farabi.plugins.mixers.sliding_attn import SlidingWindowAttention
@@ -288,6 +289,33 @@ def _estimate_halt_head(cfg: Mapping[str, Any], precision: str) -> NodeMemoryHin
     return NodeMemoryHint(param_count=float(3 * d_model + 1))
 
 
+def _estimate_slot_working_memory(cfg: Mapping[str, Any], precision: str) -> NodeMemoryHint:
+    d_model = cfg.get("d_model")
+    n_slots = cfg.get("n_slots", 16)
+    n_heads = cfg.get("n_heads", 4)
+    bias = bool(cfg.get("bias", False))
+    if not (
+        _is_positive_int(d_model) and _is_positive_int(n_slots) and _is_positive_int(n_heads)
+    ):
+        raise ValueError(
+            f"invalid memory/slot_working_memory config for estimation: "
+            f"d_model={d_model!r}, n_slots={n_slots!r}, n_heads={n_heads!r}"
+        )
+    if d_model % n_heads != 0:
+        raise ValueError(f"d_model={d_model} must be divisible by n_heads={n_heads}")
+    params = n_slots * d_model + 4 * d_model + 9 * d_model * d_model
+    if bias:
+        params += 8 * d_model
+    prec = precision.strip() if isinstance(precision, str) else ""
+    elem_bytes = BYTES_PER_PARAM.get(prec, 0.0)
+    fixed_state_bytes = float(n_slots * d_model * elem_bytes)
+    return NodeMemoryHint(
+        param_count=float(params),
+        state_bytes_per_token=0.0,
+        fixed_state_bytes=fixed_state_bytes,
+    )
+
+
 def _estimate_lm_head(cfg: Mapping[str, Any], precision: str) -> NodeMemoryHint:
     del precision
     d_model = cfg.get("d_model")
@@ -470,6 +498,19 @@ _BUILTIN_PLUGINS: tuple[tuple[PluginMeta, Callable[..., Any], NodeMemoryEstimato
     ),
     (
         PluginMeta(
+            name="slot_working_memory",
+            kind="memory",
+            version="0.1.0",
+            state_scaling="O(1)",
+            supported_precisions=("fp32", "bf16"),
+            kernel_reqs=(),
+            capabilities=("external_memory", "slot_bank", "causal", "read_write_gate"),
+        ),
+        SlotWorkingMemory,
+        _estimate_slot_working_memory,
+    ),
+    (
+        PluginMeta(
             name="lm_head",
             kind="readout",
             version="0.1.0",
@@ -519,6 +560,7 @@ __all__ = [
     "MoERoutedMLP",
     "SequentialSchedule",
     "SlidingWindowAttention",
+    "SlotWorkingMemory",
     "SoftmaxAttention",
     "SparseTopKMLP",
     "register_builtin_plugins",
