@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+import math
 from typing import Any
 
 from farabi.core.contracts import PluginMeta
 from farabi.core.registry import REGISTRY, NodeMemoryEstimator, NodeMemoryHint, PluginRegistry
 from farabi.plugins.channels.mlp import DenseMLP
+from farabi.plugins.channels.moe_routed import MoERoutedMLP
+from farabi.plugins.channels.sparse_topk import SparseTopKMLP
 from farabi.plugins.depth.sequential import SequentialSchedule
 from farabi.plugins.encoders.byte import ByteEncoder
 from farabi.plugins.mixers.causal_conv import CausalConv1dMixer
@@ -195,6 +198,66 @@ def _estimate_mlp(cfg: Mapping[str, Any], precision: str) -> NodeMemoryHint:
     return NodeMemoryHint(param_count=float(params))
 
 
+def _estimate_sparse_topk(cfg: Mapping[str, Any], precision: str) -> NodeMemoryHint:
+    del precision
+    d_model = cfg.get("d_model")
+    expansion = cfg.get("expansion", 4)
+    active_fraction = cfg.get("active_fraction", 0.25)
+    if not (
+        _is_positive_int(d_model)
+        and _is_positive_int(expansion)
+        and not isinstance(active_fraction, bool)
+        and isinstance(active_fraction, (int, float))
+        and math.isfinite(active_fraction)
+        and 0.0 < float(active_fraction) <= 1.0
+    ):
+        raise ValueError(
+            f"invalid channel/sparse_topk config for estimation: "
+            f"d_model={d_model!r}, expansion={expansion!r}, active_fraction={active_fraction!r}"
+        )
+    hidden_dim = d_model * expansion
+    params = 2 * d_model + d_model * hidden_dim + hidden_dim + hidden_dim * d_model + d_model
+    return NodeMemoryHint(
+        param_count=float(params),
+        state_bytes_per_token=0.0,
+        fixed_state_bytes=0.0,
+    )
+
+
+def _estimate_moe_routed(cfg: Mapping[str, Any], precision: str) -> NodeMemoryHint:
+    del precision
+    d_model = cfg.get("d_model")
+    n_experts = cfg.get("n_experts", 4)
+    top_k = cfg.get("top_k", 2)
+    expert_expansion = cfg.get("expert_expansion", 2)
+    activation = cfg.get("activation", "swiglu")
+    if not (
+        _is_positive_int(d_model)
+        and _is_positive_int(n_experts)
+        and _is_positive_int(top_k)
+        and top_k <= n_experts
+        and _is_positive_int(expert_expansion)
+        and activation in ("gelu", "swiglu")
+    ):
+        raise ValueError(
+            f"invalid channel/moe_routed config for estimation: "
+            f"d_model={d_model!r}, n_experts={n_experts!r}, top_k={top_k!r}, "
+            f"expert_expansion={expert_expansion!r}, activation={activation!r}"
+        )
+    hidden_dim = d_model * expert_expansion
+    if activation == "gelu":
+        per_expert = d_model * hidden_dim + hidden_dim + hidden_dim * d_model + d_model
+    else:
+        per_expert = 3 * d_model * hidden_dim
+    # Always count ALL n_experts weights, never only active top_k.
+    params = 2 * d_model + d_model * n_experts + n_experts * per_expert
+    return NodeMemoryHint(
+        param_count=float(params),
+        state_bytes_per_token=0.0,
+        fixed_state_bytes=0.0,
+    )
+
+
 def _estimate_lm_head(cfg: Mapping[str, Any], precision: str) -> NodeMemoryHint:
     del precision
     d_model = cfg.get("d_model")
@@ -293,6 +356,39 @@ _BUILTIN_PLUGINS: tuple[tuple[PluginMeta, Callable[..., Any], NodeMemoryEstimato
     ),
     (
         PluginMeta(
+            name="sparse_topk",
+            kind="channel",
+            version="0.1.0",
+            state_scaling="none",
+            supported_precisions=("fp32", "bf16"),
+            kernel_reqs=(),
+            capabilities=("relu", "topk_sparse", "residual"),
+        ),
+        SparseTopKMLP,
+        _estimate_sparse_topk,
+    ),
+    (
+        PluginMeta(
+            name="moe_routed",
+            kind="channel",
+            version="0.1.0",
+            state_scaling="none",
+            supported_precisions=("fp32", "bf16"),
+            kernel_reqs=(),
+            capabilities=(
+                "moe",
+                "topk_routing",
+                "load_balance_aux_loss",
+                "gelu",
+                "swiglu",
+                "residual",
+            ),
+        ),
+        MoERoutedMLP,
+        _estimate_moe_routed,
+    ),
+    (
+        PluginMeta(
             name="sequential",
             kind="depth",
             version="0.1.0",
@@ -336,8 +432,10 @@ __all__ = [
     "DenseMLP",
     "GatedDeltaNetMixer",
     "LMHead",
+    "MoERoutedMLP",
     "SequentialSchedule",
     "SlidingWindowAttention",
     "SoftmaxAttention",
+    "SparseTopKMLP",
     "register_builtin_plugins",
 ]
