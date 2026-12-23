@@ -262,17 +262,56 @@ def _estimate_moe_routed(cfg: Mapping[str, Any], precision: str) -> NodeMemoryHi
     )
 
 
+def _is_finite_number(value: Any) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
 def _estimate_damped_loop(cfg: Mapping[str, Any], precision: str) -> NodeMemoryHint:
-    del cfg, precision
+    del precision
+    loops = cfg.get("loops", 2)
+    damping = cfg.get("damping", 0.5)
+    cache_policy = cfg.get("cache_policy", "per_loop")
+    if not _is_positive_int(loops):
+        raise ValueError(
+            f"invalid depth/damped_loop config for estimation: loops={loops!r}"
+        )
+    if not _is_finite_number(damping) or not (0.0 <= float(damping) <= 1.0):
+        raise ValueError(
+            f"invalid depth/damped_loop config for estimation: damping={damping!r}"
+        )
+    if cache_policy not in ("first", "last", "per_loop"):
+        raise ValueError(
+            f"invalid depth/damped_loop config for estimation: cache_policy={cache_policy!r}"
+        )
     return NodeMemoryHint(param_count=0.0)
 
 
 def _estimate_adaptive_halt(cfg: Mapping[str, Any], precision: str) -> NodeMemoryHint:
     del precision
     d_model = cfg.get("d_model")
+    max_loops = cfg.get("max_loops", 4)
+    halt_threshold = cfg.get("halt_threshold", 0.5)
+    ponder_weight = cfg.get("ponder_weight", 0.01)
     if not _is_positive_int(d_model):
         raise ValueError(
             f"invalid depth/adaptive_halt config for estimation: d_model={d_model!r}"
+        )
+    if not _is_positive_int(max_loops):
+        raise ValueError(
+            f"invalid depth/adaptive_halt config for estimation: max_loops={max_loops!r}"
+        )
+    if not _is_finite_number(halt_threshold) or not (0.0 < float(halt_threshold) <= 1.0):
+        raise ValueError(
+            f"invalid depth/adaptive_halt config for estimation: halt_threshold={halt_threshold!r}"
+        )
+    if not _is_finite_number(ponder_weight) or float(ponder_weight) < 0.0:
+        raise ValueError(
+            f"invalid depth/adaptive_halt config for estimation: ponder_weight={ponder_weight!r}"
         )
     # Linear(d_model, 1) with bias.
     return NodeMemoryHint(param_count=float(d_model + 1))

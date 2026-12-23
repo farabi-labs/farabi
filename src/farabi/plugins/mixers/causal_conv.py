@@ -87,7 +87,7 @@ class CausalConv1dMixer(nn.Module):
                     raise ValueError(
                         f"Expected conv state shape {expected}, got {tuple(state.shape)}"
                     )
-                return x, state.contiguous()
+                return x, state.clone(memory_format=torch.contiguous_format)
             if ctx.mode == "decode":
                 return x, torch.zeros(
                     (bsz, self.inner_dim, pad_len), dtype=x.dtype, device=x.device

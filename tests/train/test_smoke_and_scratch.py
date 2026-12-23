@@ -243,6 +243,58 @@ def test_check_device_placement_normalizes_cuda_index() -> None:
     with pytest.raises(ValueError, match="cuda:1"):
         _check_device_placement(cuda_spec, "cuda:1")
 
+    cpu_spec = _make_cpu_spec(precision="fp32", placement="cpu")
+    _check_device_placement(cpu_spec, "cpu:0")
+    cpu0_spec = _make_cpu_spec(precision="fp32", placement="cpu:0")
+    _check_device_placement(cpu0_spec, "cpu")
+
+
+def test_train_graph_scratch_invalid_device_records_failure(tmp_path: Path) -> None:
+    data_path = _synthetic_bytes(tmp_path)
+    events_path = tmp_path / "events.jsonl"
+    card_path = tmp_path / "card.yaml"
+    save_card(
+        ExperimentCard(
+            id="bad-device-001",
+            track="explore",
+            axis="baseline",
+            rung="micro",
+            hypothesis="Invalid device emits run_failed and records a failed card.",
+            change="none",
+            metric="val_loss",
+            win_margin="lower val_loss",
+            gpu_budget_hours=0.1,
+            baseline_id=None,
+            result=None,
+        ),
+        card_path,
+    )
+    spec = _make_cpu_spec()
+    profile = load_profile(PROFILE_8GB)
+    cfg = ScratchConfig(
+        seq_len=16,
+        batch_size=4,
+        max_steps=1,
+        max_minutes=1.0,
+        seed=0,
+        data_path=data_path,
+        device="bogus_device",
+    )
+    with pytest.raises(RuntimeError):
+        train_graph_scratch(
+            spec,
+            cfg,
+            profile=profile,
+            card_path=card_path,
+            events_path=events_path,
+        )
+
+    events = [json.loads(line) for line in events_path.read_text(encoding="utf-8").splitlines()]
+    assert [ev["type"] for ev in events] == ["run_started", "run_failed"]
+    card = load_card(card_path)
+    assert card.result is not None
+    assert card.result.status == "failed"
+
 
 def test_train_graph_scratch_rejects_invalid_graph_before_training(tmp_path):
     data_path = _synthetic_bytes(tmp_path)
