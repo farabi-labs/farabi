@@ -448,7 +448,16 @@ def test_baseline_graph_estimates_nonzero_weights_and_state() -> None:
     assert estimate.state_mib > 0.0
 
     # Inferred weights match distinct params plus the non-persistent ByteEncoder pe buffer.
-    model = build_model(spec, mode="eval", registry=registry, profile=profile)
+    # Build on CPU so this non-gpu test passes on GPU-less CI runners.
+    cpu_spec = load_graph_spec(BASELINE_YAML)
+    cpu_spec.encoder.placement = "cpu"
+    for node in cpu_spec.nodes.values():
+        node.placement = "cpu"
+    if cpu_spec.memory is not None:
+        cpu_spec.memory.placement = "cpu"
+    for readout in cpu_spec.readouts.values():
+        readout.placement = "cpu"
+    model = build_model(cpu_spec, mode="eval", registry=registry, profile=profile)
     distinct = model.count_params()["distinct"]
     pe_elements = spec.encoder.config["max_seq_len"] * spec.encoder.config["d_model"]
     expected_weights_mib = ((distinct + pe_elements) * 2.0) / (1024 * 1024)
