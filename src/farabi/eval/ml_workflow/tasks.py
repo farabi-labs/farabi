@@ -16,6 +16,7 @@ import statistics
 import tempfile
 import time
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Callable
 
@@ -213,14 +214,21 @@ def _data_hygiene(rng: random.Random, seed: int, idx: int, variant_idx: int):
                 rows = list(reader)
             except (OSError, ValueError, csv.Error):
                 return False
-            expected = {
-                row["id"]: {col: row[col] for col in expected_keep_cols}
-                for row in unique_rows if row["split"] == split and row["id"] in ids
-            }
-            if reader.fieldnames != expected_keep_cols or len(rows) != len(expected):
+            if reader.fieldnames != expected_keep_cols or len(rows) != len(ids):
                 return False
-            if {row["id"]: row for row in rows} != expected:
+            if {row["id"] for row in rows} != ids:
                 return False
+            expected = {row["id"]: row for row in unique_rows if row["split"] == split}
+            for row in rows:
+                if None in row or row["split"] != split:
+                    return False
+                try:
+                    for col in ("feature_a", "feature_b", "target"):
+                        value = Decimal(row[col])
+                        if not value.is_finite() or value != Decimal(expected[row["id"]][col]):
+                            return False
+                except (InvalidOperation, TypeError):
+                    return False
         return True
 
     prompt = (
@@ -568,7 +576,7 @@ if __name__ == "__main__":
         def check(sb: MLSandbox, answer: str) -> bool:
             if not (sb.root / "work.py").is_file():
                 return False
-            probe = f"""import json, os, sys, statistics, time
+            probe = f"""import json, os, runpy, sys, statistics, time
 import numpy as np
 sys.path.insert(0, os.getcwd())
 reference = {{"__name__": "reference"}}
@@ -586,15 +594,26 @@ def measure(fn):
 _, baseline = measure(reference["compute"])
 import work
 result, elapsed = measure(work.compute)
+if not callable(getattr(work, "main", None)):
+    raise ValueError("missing main()")
+runpy.run_path("work.py", run_name="__main__")
 print(json.dumps([result, elapsed, baseline]))
 """
-            out = sb.run_python(probe)
-            if out.startswith("ERROR:"):
-                return False
             try:
+                (sb.root / "output.json").unlink(missing_ok=True)
+                out = sb.run_python(probe)
+                if out.startswith("ERROR:"):
+                    return False
                 res, elapsed, baseline = json.loads(out.strip().splitlines()[-1])
-                return math.isclose(res, expected, rel_tol=1e-10) and 0 < elapsed <= baseline / 2
-            except (ValueError, IndexError, TypeError, OverflowError, RecursionError):
+                artifact = json.loads(_artifact(sb, "output.json"))
+                script_result = artifact.get("result") if isinstance(artifact, dict) else None
+                return (
+                    _finite_number(script_result)
+                    and math.isclose(script_result, expected, rel_tol=1e-10)
+                    and math.isclose(res, expected, rel_tol=1e-10)
+                    and 0 < elapsed <= baseline / 2
+                )
+            except (OSError, ValueError, IndexError, TypeError, OverflowError, RecursionError):
                 return False
 
         prompt = (

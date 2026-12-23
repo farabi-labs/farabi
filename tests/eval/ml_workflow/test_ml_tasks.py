@@ -248,3 +248,40 @@ def test_data_hygiene_requires_original_values_and_regular_files(tmp_path: Path)
     regular = train.rename(tmp_path / "elsewhere")
     train.symlink_to(regular)
     assert not task.check(sb, answer)
+
+
+def test_data_hygiene_accepts_equivalent_csv_numbers(tmp_path: Path) -> None:
+    task = generate_ml_tasks(0, 1)[0]
+    sb = MLSandbox(tmp_path)
+    task.setup(sb)
+    _solve_reference(task, sb)
+    train = tmp_path / "train.csv"
+    original = train.read_text()
+    assert "-3.790" in original
+    train.write_text(original.replace("-3.790", "-3.79"))
+    assert task.check(sb, "")
+    for invalid in ("-3.79000000000000000001", "NaN", "Infinity", ""):
+        train.write_text(original.replace("-3.790", invalid))
+        assert not task.check(sb, "")
+
+
+@pytest.mark.parametrize("entrypoint", [
+    "",
+    "def main(): pass",
+    "def main(): pass\nif __name__ == '__main__': main()",
+    """def main():
+    open("output.json", "w").write('{"result": 0}')
+if __name__ == "__main__": main()
+""",
+])
+def test_profile_requires_fresh_script_output(tmp_path: Path, entrypoint: str) -> None:
+    task = generate_ml_tasks(0, 4)[3]
+    sb = MLSandbox(tmp_path)
+    task.setup(sb)
+    _solve_reference(task, sb)
+    work = tmp_path / "work.py"
+    source = work.read_text()
+    sb.run_python(source)
+    assert (tmp_path / "output.json").is_file()
+    work.write_text(source.split("def main()")[0] + entrypoint)
+    assert not task.check(sb, "")
