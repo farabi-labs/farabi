@@ -29,13 +29,13 @@ jobs:
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
 
       - name: Sync locked environment
-        run: uv sync --frozen --group dev
+        run: uv sync --locked --group dev
 
       - name: Verify import isolation
-        run: uv run pytest tests/core/test_isolation.py -v
+        run: uv run --locked --no-sync pytest tests/core/test_isolation.py -v
 
       - name: Run non-GPU test suite
-        run: uv run pytest -m "not gpu" -q
+        run: uv run --locked --no-sync pytest -m "not gpu" -q
 
       - name: Verify wheel build
         run: uv build --wheel

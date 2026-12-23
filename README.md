@@ -81,16 +81,18 @@ uv run farabi bench scratch \
   --device cuda --precision fp32 \
   --out reports/scratch-compare.json
 
-# Transplant a cached Qwen2/Llama donor and verify full + decode logit parity
+# Transplant a Qwen2/Llama donor and verify full + decode logit parity
+# (downloads Qwen/Qwen2.5-0.5B-Instruct on first run, ~1 GB bf16; add --local-files-only when already cached)
 uv run farabi transplant \
   --model Qwen/Qwen2.5-0.5B-Instruct \
   --profile profiles/8gb-laptop.yaml \
   --precision bf16 --placement cuda:0 \
   --license apache-2.0 \
   --out reports/qwen25-05b-bf16 \
-  --verify-parity --local-files-only --prompt-count 8
+  --verify-parity --prompt-count 8
 
 # Distill one attention block into gated_deltanet offline from cached activations
+# (--tokenizer reads from the local HF cache populated by the transplant step above)
 uv run farabi distill node \
   --package reports/qwen25-05b-bf16 \
   --profile profiles/8gb-laptop.yaml \
