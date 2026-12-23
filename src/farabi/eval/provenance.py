@@ -66,10 +66,11 @@ def build_provenance(
     wall_seconds: float,
     monotonic_seconds: float,
     idle_context_mib: float,
+    sandbox_profiles: dict[str, str] | None = None,
 ) -> dict:
     """Assemble the provenance block recorded in every evaluation report."""
     git_state = collect_git_state()
-    return {
+    prov = {
         "git_sha": git_state["git_sha"],
         "git_dirty": git_state["git_dirty"],
         "git_diff_hash": git_state["git_diff_hash"],
@@ -85,3 +86,6 @@ def build_provenance(
         "monotonic_seconds": monotonic_seconds,
         "idle_context_mib": idle_context_mib,
     }
+    if sandbox_profiles is not None:
+        prov["sandbox_profiles"] = dict(sandbox_profiles)
+    return prov
