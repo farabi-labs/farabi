@@ -33,16 +33,37 @@ def _require_positive_int(cfg: Mapping[str, Any], key: str) -> int:
 
 
 def _extract_rope_theta(hf_config: Mapping[str, Any]) -> float:
+    rope_params = hf_config.get("rope_parameters")
+    if isinstance(rope_params, Mapping):
+        rope_type = rope_params.get("rope_type")
+        if rope_type is not None and rope_type != "default":
+            raise ValueError(
+                f"Unsupported HF RoPE type {rope_type!r}; only 'default' (unscaled) RoPE is supported"
+            )
+    rope_scaling = hf_config.get("rope_scaling")
+    if rope_scaling is not None:
+        if isinstance(rope_scaling, Mapping):
+            scaling_type = rope_scaling.get("rope_type") or rope_scaling.get("type")
+            if scaling_type not in (None, "default"):
+                raise ValueError(
+                    f"Unsupported HF rope_scaling {scaling_type!r}; only unscaled RoPE is supported"
+                )
+        else:
+            raise ValueError(
+                f"Unsupported HF rope_scaling {rope_scaling!r}; only unscaled RoPE is supported"
+            )
+
     raw = hf_config.get("rope_theta")
-    if raw is None:
-        rope_params = hf_config.get("rope_parameters")
-        if isinstance(rope_params, Mapping):
-            raw = rope_params.get("rope_theta")
+    if raw is None and isinstance(rope_params, Mapping):
+        raw = rope_params.get("rope_theta")
     if raw is None:
         return 10000.0
     if isinstance(raw, bool) or not isinstance(raw, (int, float)):
         raise ValueError(f"HF config field 'rope_theta' must be a number, got {raw!r}")
-    return float(raw)
+    theta = float(raw)
+    if not (theta > 0.0) or not (theta < float("inf")):
+        raise ValueError(f"HF config field 'rope_theta' must be finite and positive, got {raw!r}")
+    return theta
 
 
 def _resolve_attention_biases(model_type: str, hf_config: Mapping[str, Any]) -> tuple[bool, bool]:
@@ -73,6 +94,20 @@ def build_llama_like_spec(
 
     if hf_config.get("mlp_bias", False):
         raise ValueError("Unsupported HF config: mlp_bias=True is not supported by rms_swiglu")
+    hidden_act = hf_config.get("hidden_act")
+    if hidden_act is not None and hidden_act != "silu":
+        raise ValueError(
+            f"Unsupported HF config: hidden_act={hidden_act!r}; only 'silu' is supported"
+        )
+    if hf_config.get("use_sliding_window") and hf_config.get("sliding_window") is not None:
+        raise ValueError(
+            "Unsupported HF config: use_sliding_window=True is not supported by rope_attn"
+        )
+    layer_types = hf_config.get("layer_types")
+    if isinstance(layer_types, (list, tuple)) and any(t == "sliding_attention" for t in layer_types):
+        raise ValueError(
+            "Unsupported HF config: sliding_attention layers are not supported by rope_attn"
+        )
 
     hidden_size = _require_positive_int(hf_config, "hidden_size")
     num_layers = _require_positive_int(hf_config, "num_hidden_layers")
@@ -100,7 +135,14 @@ def build_llama_like_spec(
     else:
         head_dim = _require_positive_int(hf_config, "head_dim")
 
-    rms_norm_eps = float(hf_config.get("rms_norm_eps", 1e-6))
+    raw_eps = hf_config.get("rms_norm_eps", 1e-6)
+    if isinstance(raw_eps, bool) or not isinstance(raw_eps, (int, float)):
+        raise ValueError(f"HF config field 'rms_norm_eps' must be a number, got {raw_eps!r}")
+    rms_norm_eps = float(raw_eps)
+    if not (rms_norm_eps > 0.0) or not (rms_norm_eps < float("inf")):
+        raise ValueError(
+            f"HF config field 'rms_norm_eps' must be finite and positive, got {raw_eps!r}"
+        )
     rope_theta = _extract_rope_theta(hf_config)
     tie_word_embeddings = bool(hf_config.get("tie_word_embeddings", False))
     qkv_bias, o_bias = _resolve_attention_biases(model_type, hf_config)

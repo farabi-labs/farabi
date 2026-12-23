@@ -135,3 +135,18 @@ def test_verify_logit_parity_rejects_nan_logits_and_empty_prompts() -> None:
             [torch.randint(0, 128, (1, 4))],
             dtype="fp32",
         )
+
+    for bad_thresholds, match in (
+        ({"max_abs_diff": -0.1, "max_kl": 1e-6, "top1_agreement": 1.0}, "non-negative"),
+        ({"max_abs_diff": 1e-4, "max_kl": -1e-6, "top1_agreement": 1.0}, "non-negative"),
+        ({"max_abs_diff": 1e-4, "max_kl": 1e-6, "top1_agreement": 1.5}, "top1_agreement"),
+        ({"max_abs_diff": 1e-4, "max_kl": 1e-6, "top1_agreement": -0.1}, "non-negative"),
+    ):
+        with pytest.raises(ValueError, match=match):
+            verify_logit_parity(
+                hf_model,
+                mod_model,
+                [torch.randint(0, 128, (1, 4))],
+                dtype="fp32",
+                thresholds=bad_thresholds,
+            )

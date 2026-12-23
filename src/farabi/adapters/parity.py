@@ -64,7 +64,14 @@ def _resolve_thresholds(dtype: str, thresholds: Mapping[str, float] | None) -> d
         val = thresholds[key]
         if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
             raise ValueError(f"Parity threshold {key!r} must be a finite number, got {val!r}")
-        resolved[key] = float(val)
+        fval = float(val)
+        if fval < 0.0:
+            raise ValueError(f"Parity threshold {key!r} must be non-negative, got {val!r}")
+        if key == "top1_agreement" and fval > 1.0:
+            raise ValueError(
+                f"Parity threshold 'top1_agreement' must be in [0.0, 1.0], got {val!r}"
+            )
+        resolved[key] = fval
     return resolved
 
 

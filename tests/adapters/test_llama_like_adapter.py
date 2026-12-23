@@ -266,6 +266,33 @@ def test_build_spec_rejects_unsupported_model_type() -> None:
             placement="cpu",
         )
 
+    for extra, match in (
+        ({"rope_parameters": {"rope_type": "llama3", "rope_theta": 10000.0}}, "llama3"),
+        ({"rope_scaling": {"type": "yarn", "factor": 2.0}}, "rope_scaling"),
+        ({"rope_theta": -1.0}, "rope_theta"),
+        ({"rms_norm_eps": 0.0}, "rms_norm_eps"),
+        ({"hidden_act": "gelu"}, "hidden_act"),
+        ({"use_sliding_window": True, "sliding_window": 128}, "sliding_window"),
+        ({"layer_types": ["full_attention", "sliding_attention"]}, "sliding_attention"),
+    ):
+        cfg = {
+            "model_type": "qwen2",
+            "hidden_size": 64,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4,
+            "intermediate_size": 172,
+            "vocab_size": 128,
+            **extra,
+        }
+        with pytest.raises(ValueError, match=match):
+            build_llama_like_spec(
+                cfg,
+                graph_id="bad-extra",
+                target_profile=_TINY_PROFILE.id,
+                precision="fp32",
+                placement="cpu",
+            )
+
 
 def test_transplant_hf_model_writes_package_and_provenance(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

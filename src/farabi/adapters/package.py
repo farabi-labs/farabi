@@ -74,11 +74,10 @@ def load_graph_package(
                     f"Tied weight mismatch in {pkg_path}: {tied_key!r} differs from {src_key!r}"
                 )
 
-    moved = {
-        key: loaded[key].to(device=model_sd[key].device, dtype=model_sd[key].dtype)
-        for key in loaded_keys
-    }
-    model.load_state_dict(moved, strict=False)
+    # Load directly from CPU tensors into pre-allocated model parameters/buffers
+    # to avoid staging a full second copy of all weights on CUDA.
+    with torch.no_grad():
+        model.load_state_dict(loaded, strict=False)
     if mode == "train":
         model.train()
     else:
