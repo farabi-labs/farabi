@@ -357,3 +357,101 @@ def test_distill_node_local_rejects_nonfinite_loss_and_handles_aux_loss(tmp_path
                 out_weights_path=tmp_path / "never.safetensors",
                 profile=_CPU_PROFILE,
             )
+
+
+def test_cache_node_activations_rejects_fp16_cast_overflow(tmp_path: Path) -> None:
+    donor = _make_tiny_donor_model()
+    # Scale the output of attn_1 so activations are finite in fp32 but overflow fp16 (> 65504).
+    with torch.no_grad():
+        donor.nodes["attn_1"].o_proj.weight.mul_(1e6)
+
+    gen = torch.Generator().manual_seed(7)
+    train_batches = [torch.randint(0, 64, (2, 8), generator=gen)]
+    val_batches = [torch.randint(64, 128, (2, 8), generator=gen)]
+
+    # Sanity check: the raw fp32 activations are still finite, so only the post-cast check catches it.
+    with torch.no_grad():
+        captured: list[torch.Tensor] = []
+        handle = donor.nodes["attn_1"].register_forward_hook(
+            lambda _m, _inp, out: captured.append(out[0] if isinstance(out, tuple) else out)
+        )
+        try:
+            donor(train_batches[0], state=None, ctx=ExecContext(mode="eval", seq_len=8))
+        finally:
+            handle.remove()
+        assert torch.isfinite(captured[0]).all()
+        assert float(captured[0].abs().max().item()) > 65504.0
+
+    with pytest.raises(FloatingPointError, match="non-finite"):
+        cache_node_activations(
+            donor,
+            "attn_1",
+            train_batches,
+            val_batches,
+            out_dir=tmp_path / "fp16_overflow_cache",
+            cache_dtype="fp16",
+        )
+    assert not (tmp_path / "fp16_overflow_cache" / "train.pt").exists()
+
+
+def test_distill_node_local_vram_precheck_accounts_for_adamw_overhead(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from farabi.core.registry import NodeMemoryHint, REGISTRY
+
+    donor = _make_tiny_donor_model()
+    gen = torch.Generator().manual_seed(11)
+    train_batches = [torch.randint(0, 64, (2, 8), generator=gen)]
+    val_batches = [torch.randint(64, 128, (2, 8), generator=gen)]
+    cache_dir = tmp_path / "cache"
+    cache_node_activations(
+        donor,
+        "attn_1",
+        train_batches,
+        val_batches,
+        out_dir=cache_dir,
+        cache_dtype="fp32",
+    )
+    del donor
+
+    # 2000 MiB of fp32 weights (524,288,000 params) fits under 7500 MiB at 1x,
+    # but 4x (weights + grads + AdamW m/v) + idle (550 MiB) = 8550 MiB > 7500 MiB.
+    params_for_2000_mib = (2000.0 * float(2**20)) / 4.0
+    monkeypatch.setattr(
+        REGISTRY,
+        "get_estimator",
+        lambda kind, name: (lambda cfg, prec: NodeMemoryHint(param_count=params_for_2000_mib)),
+    )
+    monkeypatch.setattr(
+        "farabi.train.distill.gpu_slot",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("gpu_slot must not be acquired")),
+    )
+
+    cuda_profile = HardwareProfile(
+        id="8gb-test",
+        vram_total_mib=8192,
+        torch_usable_mib=7500,
+        idle_context_mib=550,
+        vram_budget_mib=7500,
+        ram_gb=16.0,
+        target_context=64,
+        allow_cpu_offload=True,
+        num_gpus=1,
+        measured=False,
+    )
+    cfg = DistillConfig(
+        node_id="attn_1",
+        replacement_plugin="gated_deltanet",
+        replacement_kind="mixer",
+        replacement_config={"d_model": 64, "n_heads": 4},
+        max_steps=1,
+        batch_size=2,
+        device="cuda",
+    )
+    with pytest.raises(ValueError, match="4x"):
+        distill_node_local(
+            cache_dir,
+            cfg,
+            out_weights_path=tmp_path / "should_not_exist.safetensors",
+            profile=cuda_profile,
+        )
