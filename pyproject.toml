@@ -1,7 +1,10 @@
 [project]
 name = "farabi"
 version = "0.1.0"
-description = "A micro-lab for local frontier intelligence: taking the LLM apart on an 8 GB GPU."
+description = "Sovereign open-source local agentic LLM software with a non-Transformer-first modular core."
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "torch",
