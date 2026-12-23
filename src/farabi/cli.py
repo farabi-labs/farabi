@@ -379,6 +379,10 @@ def _transplant(args) -> int:
     token_batches = []
     for i in range(args.prompt_count):
         prompt = _PARITY_PROMPTS[i]
+        ids = tokenizer.encode(prompt, add_special_tokens=True)
+        if len(ids) < 2:
+            raise ValueError(f"Parity prompt {i} tokenized to fewer than 2 tokens: {ids!r}")
+        token_batches.append(torch.tensor([ids], dtype=torch.long))
 
     def _run_parity():
         meter = VramMeter()

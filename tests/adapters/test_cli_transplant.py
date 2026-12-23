@@ -319,3 +319,54 @@ def test_cli_transplant_verify_parity_rejects_dual_model_over_budget(
     assert any("Dual-model parity verification requires" in e for e in payload["errors"])
     prov = json.loads((pkg_dir / "provenance.json").read_text(encoding="utf-8"))
     assert prov["parity_passed"] is False
+
+
+def test_cli_transplant_verify_parity_cpu_writes_parity_passed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import transformers
+
+    torch.manual_seed(29)
+    cfg = Qwen2Config(
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        vocab_size=256,
+        rope_theta=1e6,
+        rms_norm_eps=1e-6,
+        tie_word_embeddings=True,
+    )
+    tiny = Qwen2ForCausalLM(cfg).eval()
+    profile_path = tmp_path / "tiny-cpu.yaml"
+    profile_path.write_text(_TINY_PROFILE_YAML, encoding="utf-8")
+    out_dir = tmp_path / "verified_pkg"
+
+    class _FakeTokenizer:
+        def encode(self, text: str, add_special_tokens: bool = True) -> list[int]:
+            del add_special_tokens
+            return [b % 256 for b in text.encode("utf-8")[:8]]
+
+    monkeypatch.setattr(transformers.AutoConfig, "from_pretrained", lambda *a, **kw: tiny.config)
+    monkeypatch.setattr(transformers.AutoModelForCausalLM, "from_pretrained", lambda *a, **kw: tiny)
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", lambda *a, **kw: _FakeTokenizer())
+
+    rc = main([
+        "transplant",
+        "--model", "in-memory/tiny-qwen2",
+        "--profile", str(profile_path),
+        "--precision", "fp32",
+        "--placement", "cpu",
+        "--out", str(out_dir),
+        "--verify-parity",
+        "--prompt-count", "2",
+        "--local-files-only",
+    ])
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["parity"]["passed"] is True
+    assert payload["parity"]["n_prompts"] == 2
+    prov = json.loads((out_dir / "provenance.json").read_text(encoding="utf-8"))
+    assert prov["parity_passed"] is True
+    assert prov["parity"]["passed"] is True
