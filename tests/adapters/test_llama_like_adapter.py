@@ -274,6 +274,9 @@ def test_build_spec_rejects_unsupported_model_type() -> None:
         ({"hidden_act": "gelu"}, "hidden_act"),
         ({"use_sliding_window": True, "sliding_window": 128}, "sliding_window"),
         ({"layer_types": ["full_attention", "sliding_attention"]}, "sliding_attention"),
+        ({"layer_types": ["full_attention", "linear_attention"]}, "linear_attention"),
+        ({"rope_parameters": {"rope_type": "default", "factor": 2.0, "rope_theta": 10000.0}}, "factor"),
+        ({"partial_rotary_factor": 0.5}, "partial_rotary_factor"),
     ):
         cfg = {
             "model_type": "qwen2",

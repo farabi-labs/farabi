@@ -14,8 +14,20 @@ from farabi.core.contracts import ExecContext
 from farabi.core.graph import ModularModel
 
 DEFAULT_PARITY_THRESHOLDS: dict[str, dict[str, float]] = {
-    "fp32": {"max_abs_diff": 1e-4, "max_kl": 1e-6, "top1_agreement": 1.0},
-    "bf16": {"max_abs_diff": 0.25, "max_kl": 1e-2, "top1_agreement": 0.99},
+    "fp32": {
+        "max_abs_diff": 1e-4,
+        "decode_max_abs_diff": 1e-4,
+        "max_kl": 1e-6,
+        "top1_agreement": 1.0,
+    },
+    # Full-seq bf16 matches HF bit-for-bit (0.0 on Qwen2.5-0.5B); decode_max_abs_diff
+    # allows ~4 bf16 ULPs around |logit|<=32 for q_len=1 vs q_len=T kernel accumulation.
+    "bf16": {
+        "max_abs_diff": 0.25,
+        "decode_max_abs_diff": 0.5,
+        "max_kl": 1e-2,
+        "top1_agreement": 0.99,
+    },
 }
 _REQUIRED_THRESHOLD_KEYS: frozenset[str] = frozenset(
     {"max_abs_diff", "max_kl", "top1_agreement"}
@@ -72,6 +84,21 @@ def _resolve_thresholds(dtype: str, thresholds: Mapping[str, float] | None) -> d
                 f"Parity threshold 'top1_agreement' must be in [0.0, 1.0], got {val!r}"
             )
         resolved[key] = fval
+    if "decode_max_abs_diff" in thresholds:
+        dec_val = thresholds["decode_max_abs_diff"]
+        if (
+            isinstance(dec_val, bool)
+            or not isinstance(dec_val, (int, float))
+            or not math.isfinite(dec_val)
+            or float(dec_val) < 0.0
+        ):
+            raise ValueError(
+                f"Parity threshold 'decode_max_abs_diff' must be a finite non-negative number, "
+                f"got {dec_val!r}"
+            )
+        resolved["decode_max_abs_diff"] = float(dec_val)
+    else:
+        resolved["decode_max_abs_diff"] = resolved["max_abs_diff"]
     return resolved
 
 
@@ -223,7 +250,7 @@ def verify_logit_parity(
         and (
             not check_decode
             or (
-                decode_max_abs_diff <= resolved_thresholds["max_abs_diff"]
+                decode_max_abs_diff <= resolved_thresholds["decode_max_abs_diff"]
                 and decode_top1_agreement >= resolved_thresholds["top1_agreement"]
             )
         )

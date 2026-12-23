@@ -40,6 +40,15 @@ def _extract_rope_theta(hf_config: Mapping[str, Any]) -> float:
             raise ValueError(
                 f"Unsupported HF RoPE type {rope_type!r}; only 'default' (unscaled) RoPE is supported"
             )
+        rope_factor = rope_params.get("factor")
+        if rope_factor is not None and (
+            isinstance(rope_factor, bool)
+            or not isinstance(rope_factor, (int, float))
+            or float(rope_factor) != 1.0
+        ):
+            raise ValueError(
+                f"Unsupported HF RoPE factor {rope_factor!r}; only unscaled RoPE (factor=1.0) is supported"
+            )
     rope_scaling = hf_config.get("rope_scaling")
     if rope_scaling is not None:
         if isinstance(rope_scaling, Mapping):
@@ -103,10 +112,20 @@ def build_llama_like_spec(
         raise ValueError(
             "Unsupported HF config: use_sliding_window=True is not supported by rope_attn"
         )
-    layer_types = hf_config.get("layer_types")
-    if isinstance(layer_types, (list, tuple)) and any(t == "sliding_attention" for t in layer_types):
+    partial_rotary = hf_config.get("partial_rotary_factor")
+    if partial_rotary is not None and (
+        isinstance(partial_rotary, bool)
+        or not isinstance(partial_rotary, (int, float))
+        or float(partial_rotary) != 1.0
+    ):
         raise ValueError(
-            "Unsupported HF config: sliding_attention layers are not supported by rope_attn"
+            f"Unsupported HF config: partial_rotary_factor={partial_rotary!r}; only 1.0 is supported"
+        )
+    layer_types = hf_config.get("layer_types")
+    if isinstance(layer_types, (list, tuple)) and any(t != "full_attention" for t in layer_types):
+        bad_types = sorted({str(t) for t in layer_types if t != "full_attention"})
+        raise ValueError(
+            f"Unsupported HF config: non-full_attention layer_types {bad_types} are not supported by rope_attn"
         )
 
     hidden_size = _require_positive_int(hf_config, "hidden_size")

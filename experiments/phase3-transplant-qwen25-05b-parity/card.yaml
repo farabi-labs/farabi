@@ -1,7 +1,7 @@
 id: phase3-transplant-qwen25-05b-parity
-track: exploit
+track: explore
 axis: baseline
-rung: parity
+rung: measure
 hypothesis: 'Transplanting the locally cached Qwen/Qwen2.5-0.5B-Instruct (Qwen2ForCausalLM,
   tie_word_embeddings=True, qkv_bias=True, o_bias=False, rope_theta=1e6, 24 layers,
   hidden_size=896, intermediate_size=4864) into a Farabi GraphSpec package produces

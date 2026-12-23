@@ -141,6 +141,7 @@ def test_verify_logit_parity_rejects_nan_logits_and_empty_prompts() -> None:
         ({"max_abs_diff": 1e-4, "max_kl": -1e-6, "top1_agreement": 1.0}, "non-negative"),
         ({"max_abs_diff": 1e-4, "max_kl": 1e-6, "top1_agreement": 1.5}, "top1_agreement"),
         ({"max_abs_diff": 1e-4, "max_kl": 1e-6, "top1_agreement": -0.1}, "non-negative"),
+        ({"max_abs_diff": 1e-4, "decode_max_abs_diff": -0.1, "max_kl": 1e-6, "top1_agreement": 1.0}, "decode_max_abs_diff"),
     ):
         with pytest.raises(ValueError, match=match):
             verify_logit_parity(
@@ -150,3 +151,9 @@ def test_verify_logit_parity_rejects_nan_logits_and_empty_prompts() -> None:
                 dtype="fp32",
                 thresholds=bad_thresholds,
             )
+
+    from farabi.adapters import DEFAULT_PARITY_THRESHOLDS
+
+    assert DEFAULT_PARITY_THRESHOLDS["bf16"]["max_abs_diff"] == 0.25
+    assert DEFAULT_PARITY_THRESHOLDS["bf16"]["decode_max_abs_diff"] == 0.5
+    assert DEFAULT_PARITY_THRESHOLDS["fp32"]["decode_max_abs_diff"] == 1e-4

@@ -340,3 +340,20 @@ def test_distill_node_local_rejects_nonfinite_loss_and_handles_aux_loss(tmp_path
     assert not (tmp_path / "should_not_exist.safetensors").exists()
     nan_events = _read_events(nan_events_path)
     assert nan_events[-1]["type"] == "run_failed"
+
+    # 3. Non-int overlap metadata (bool/float/str/null) must raise ValueError.
+    for bad_overlap in (False, 0.0, "0", None):
+        bad_meta = json.loads((mlp_cache / "meta.json").read_text(encoding="utf-8"))
+        bad_meta["overlap"] = bad_overlap
+        bad_cache = tmp_path / f"bad_overlap_{type(bad_overlap).__name__}"
+        bad_cache.mkdir()
+        (bad_cache / "train.pt").write_bytes((mlp_cache / "train.pt").read_bytes())
+        (bad_cache / "val.pt").write_bytes((mlp_cache / "val.pt").read_bytes())
+        (bad_cache / "meta.json").write_text(json.dumps(bad_meta), encoding="utf-8")
+        with pytest.raises(ValueError, match="overlap"):
+            distill_node_local(
+                bad_cache,
+                moe_cfg,
+                out_weights_path=tmp_path / "never.safetensors",
+                profile=_CPU_PROFILE,
+            )

@@ -349,9 +349,22 @@ def _transplant(args) -> int:
     tokenizer = AutoTokenizer.from_pretrained(
         args.model, local_files_only=args.local_files_only
     )
+    if isinstance(args.prompt_count, bool) or not (1 <= args.prompt_count <= len(_PARITY_PROMPTS)):
+        print(
+            json.dumps(
+                {
+                    "valid": False,
+                    "errors": [
+                        f"--prompt-count must be in [1, {len(_PARITY_PROMPTS)}], got {args.prompt_count!r}"
+                    ],
+                },
+                indent=2,
+            )
+        )
+        return 1
     token_batches = []
     for i in range(args.prompt_count):
-        prompt = _PARITY_PROMPTS[i % len(_PARITY_PROMPTS)]
+        prompt = _PARITY_PROMPTS[i]
         ids = tokenizer.encode(prompt, add_special_tokens=True)
         if len(ids) < 2:
             raise ValueError(f"Parity prompt {i} tokenized to fewer than 2 tokens: {ids!r}")

@@ -154,7 +154,12 @@ def _capture_split(
                 f"got {type(mod_inputs[0]).__name__ if mod_inputs else 'empty'}"
             )
         input_x = mod_inputs[0]
-        output_y = mod_output[0] if isinstance(mod_output, tuple) else mod_output
+        if isinstance(mod_output, tuple):
+            if not mod_output:
+                raise TypeError(f"Node {node_id!r} returned an empty tuple")
+            output_y = mod_output[0]
+        else:
+            output_y = mod_output
         if not isinstance(output_y, Tensor):
             raise TypeError(
                 f"Expected Tensor output from node {node_id!r}, got {type(output_y).__name__}"
@@ -329,7 +334,12 @@ def _load_split_pt(path: Path, split_name: str) -> tuple[list[Tensor], list[Tens
 def _student_forward(student: nn.Module, x: Tensor, *, mode: str) -> Tensor:
     ctx = ExecContext(mode=mode, seq_len=x.size(1))
     out = student(x, None, ctx)
-    pred = out[0] if isinstance(out, tuple) else out
+    if isinstance(out, tuple):
+        if not out:
+            raise TypeError("Replacement node returned an empty tuple")
+        pred = out[0]
+    else:
+        pred = out
     if not isinstance(pred, Tensor):
         raise TypeError(f"Replacement node returned {type(pred).__name__}, expected Tensor")
     return pred
@@ -629,10 +639,11 @@ def distill_node_local(
         if not meta_path.is_file():
             raise FileNotFoundError(f"Missing activation cache metadata: {meta_path}")
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        if int(meta.get("overlap", -1)) != 0:
+        raw_overlap = meta.get("overlap", -1)
+        if isinstance(raw_overlap, bool) or not isinstance(raw_overlap, int) or raw_overlap != 0:
             raise ValueError(
-                f"Activation cache {cache_path} reports non-zero train/val overlap: "
-                f"{meta.get('overlap')!r}"
+                f"Activation cache {cache_path} reports invalid or non-zero train/val overlap: "
+                f"{raw_overlap!r}"
             )
 
         train_inputs, train_targets = _load_split_pt(cache_path / "train.pt", "train")
