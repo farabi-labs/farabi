@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Callable
 
 from farabi.eval.ml_workflow.sandbox import MLSandbox
-from farabi.eval.sandbox.loop import MALFORMED_REPLY, MAX_NEW_TOKENS, TaskRun
+from farabi.eval.sandbox.loop import MAX_NEW_TOKENS, TaskRun
 from farabi.eval.types import Generator
 
 ML_FAMILIES = ("data_hygiene", "train_debug", "exp_workflow", "profile_opt")
@@ -82,42 +82,22 @@ def generate_ml_tasks(seed: int, n: int) -> list[MLTask]:
 
 def run_ml_task(gen: Generator, task: MLTask, seed: int, max_steps: int = 12) -> TaskRun:
     """Run one ``MLTask`` inside a fresh CPU-only ``MLSandbox``."""
+    from farabi.agent.loop import AgentConfig, run_agent
+
     start = time.perf_counter()
     with tempfile.TemporaryDirectory(prefix="farabi-ml-sandbox-") as tmp:
         sb = MLSandbox(Path(tmp))
         task.setup(sb)
-        messages = [
-            {"role": "system", "content": ML_SYSTEM_PROMPT},
-            {"role": "user", "content": task.prompt},
-        ]
-        malformed, answer, steps = 0, None, 0
-        turn_events: list[dict] = []
-        while steps < max_steps and answer is None:
-            steps += 1
-            r = gen.generate(messages, sb.schemas(), MAX_NEW_TOKENS, seed)
-            messages.append({"role": "assistant", "content": r.text})
-            tool_results: list[dict] = []
-            if not r.tool_calls and not r.malformed:
-                answer = r.text
-                turn_events.append({"tool_results": tool_results})
-                continue
-            if r.malformed:
-                malformed += 1
-                messages.append({"role": "tool", "name": "error", "content": MALFORMED_REPLY})
-                tool_results.append({"name": "error", "content": MALFORMED_REPLY, "is_error": True})
-            for call in r.tool_calls:
-                bad = sb.invalid(call)
-                malformed += bad is not None
-                reply = bad or sb.call(call)
-                messages.append({"role": "tool", "name": call.name, "content": reply})
-                tool_results.append({
-                    "name": call.name,
-                    "content": reply,
-                    "is_error": bad is not None or reply.startswith("ERROR:"),
-                })
-            turn_events.append({"tool_results": tool_results})
-        success = answer is not None and task.check(sb, answer)
-    return TaskRun(success, steps, malformed, time.perf_counter() - start, turn_events)
+        result = run_agent(
+            gen, sb, task.prompt,
+            cfg=AgentConfig(max_steps=max_steps, max_new_tokens=MAX_NEW_TOKENS,
+                            seed=seed, system_prompt=ML_SYSTEM_PROMPT),
+            checker=task.check,
+        )
+    return TaskRun(
+        bool(result.success), result.steps, result.malformed_calls, time.perf_counter() - start,
+        [{"tool_results": turn["tool_results"]} for turn in result.turns],
+    )
 
 
 def _artifact(sb: MLSandbox, name: str) -> str:
