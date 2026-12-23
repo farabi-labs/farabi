@@ -7,7 +7,10 @@ from pathlib import Path
 
 
 def build_parser() -> argparse.ArgumentParser:
+    from farabi import __version__
+
     parser = argparse.ArgumentParser(prog="farabi", description="Farabi micro-lab")
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = parser.add_subparsers(dest="command")
     _add_eval(sub)
     _add_graph(sub)

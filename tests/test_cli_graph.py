@@ -70,3 +70,13 @@ def test_cli_plugins_list_outputs_builtin_plugins_json(capsys):
     names = {entry["name"] for entry in plugins}
     assert "softmax_attn" in names
     assert "byte" in names
+
+
+def test_cli_version_flag(capsys):
+    import pytest
+    from farabi import __version__
+
+    with pytest.raises(SystemExit) as exc:
+        main(["--version"])
+    assert exc.value.code == 0
+    assert __version__ in capsys.readouterr().out

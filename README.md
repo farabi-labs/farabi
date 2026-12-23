@@ -1,91 +1,116 @@
 # Farabi
 
-A micro-lab for local frontier intelligence. Farabi takes the LLM apart and
-recombines its parts to find what yields the most intelligence on one consumer
-GPU: an RTX 5070 laptop card with 8 GB of VRAM.
+**Sovereign local agentic intelligence.** Farabi is open-source, Apache-2.0 software for building, modifying, benchmarking, transplanting, and running **non-Transformer-first modular LLMs** on consumer hardware — using an 8 GB laptop GPU as the universal baseline floor and scaling up cleanly through declarative hardware profiles.
 
-Two tracks share one lab:
+Instead of treating the Transformer (`SoftmaxAttention` + dense MLP + sequential stack + static LM head) as an immovable monolith, every core component in `farabi.core` is a typed, swappable dual-mode plugin (`state=None` parallel training + `CoreState` cached incremental decode).
 
-- **Farabi-0**: an open-weights donor model, modified at the component level
-  (attention operators, looping blocks, probability readout, sparse
-  activation) and tuned to act as an agent.
-- **Explorations**: open-ended architecture research on a micro-bench of tiny
-  models trained from scratch, plus measurements on the donor.
+- **Design Spec:** [docs/superpowers/specs/2026-12-21-farabi-modular-core-design.md](docs/superpowers/specs/2026-12-21-farabi-modular-core-design.md)
+- **License:** [Apache-2.0](LICENSE) (`Copyright 2026 ray-aqno`)
 
-Every experiment is written down as a card before it runs, every GPU job goes
-through one queue, and every claimed win is measured against a baseline on the
-same harness.
+---
 
-Design: `docs/superpowers/specs/2026-11-15-farabi-0-design.md`
+## What Works Today (Phases 0–3 on `main`)
+
+- **Dual-mode modular core (`farabi.core`):** `CoreState`, plugin contracts, registry with `.describe()` JSON metadata, declarative `GraphSpec` YAML schema (`source_weights` optional), explicit `(precision, placement, mode)` fail-loud validator, hardware-profile VRAM budgeting (`8gb-laptop` floor + `16gb` / `24gb` / `48gb` / `80gb` / multi-GPU templates), and schema-v1 JSONL events. Zero `transformers` or `bitsandbytes` imports in `core/`, `plugins/`, `profiles/`, `train/`, and `bench/`.
+- **Post-Transformer & baseline plugins (`farabi.plugins`):**
+  - Encoders: `byte`, `token_embed`
+  - Sequence mixers: `softmax_attn`, `sliding_attn` (`O(W)`), `causal_conv` (`O(W)`, `torch-fallback`), `gated_deltanet` (`O(1)` `fp32` state, `torch-fallback`), `rope_attn` (dynamic `inv_freq`, GQA, `qkv_bias`/`o_bias`)
+  - Channel mixers: `mlp` (GELU/SwiGLU), `sparse_topk`, `moe_routed` (Switch load-balance `aux_loss`), `rms_swiglu`
+  - Depth schedules: `sequential`, `damped_loop` (`first`/`last`/`per_loop` cache policies), `adaptive_halt` (ACT ponder loss + chunk-invariant decode)
+  - Memory & readouts: `slot_working_memory` (`O(1)`), `lm_head`, `halt_head`, `rms_lm_head`
+- **Donor transplant & block-local distillation (`farabi.adapters`, `farabi.train.distill`):**
+  - Transplant `LlamaForCausalLM` / `Qwen2ForCausalLM` checkpoints into standalone `graph.yaml` + `model.safetensors` + `provenance.json` packages (HF-free loading via `load_graph_package`).
+  - Mandatory full-sequence + incremental-decode parity gate (`verify_logit_parity`), gating `farabi distill node` on `parity_passed: true` unless `--allow-unverified` is passed.
+  - Offline activation-cached block-local distillation (`cache_node_activations` + `distill_node_local`, `fp32` master weights, disjoint SHA-256-verified splits).
+- **Hardened evaluation & cards (`farabi.eval`, `farabi.cards`):** Provenance + full JSONL transcripts, `strict-v1` JSON-only XML tool parser (`xml-pylit-v1` opt-in), leak-free `toolcall` split, pre-registered experiment cards, `gpu_slot` serialization, and `VramMeter`.
+
+### Verified Proof Runs (RTX 5070 Laptop GPU, 8,151 MiB VRAM)
+
+- **Phase 2 scratch proof (100 steps, `fp32`, `torch-fallback`):** All 5 shipped `configs/graphs/micro-*.yaml` configs trained with zero OOM, finite `val_loss`, and `130–470 MiB` peak VRAM — [docs/experiments/2026-12-22-phase2-scratch-smoke.md](docs/experiments/2026-12-22-phase2-scratch-smoke.md).
+- **Phase 3 donor parity (`Qwen/Qwen2.5-0.5B-Instruct`, 494M params, 24 layers):**
+  - `bf16`: full-seq **`max_abs_diff = 0.0`**, `max_kl = 0.0`, `top1_agreement = 1.0`, `decode_max_abs_diff = 0.2695 <= 0.5`, `decode_top1_agreement = 1.0`, `2,050 MiB` peak VRAM (both models loaded).
+  - `fp32`: `max_abs_diff = 3.15e-5`, `decode_max_abs_diff = 3.34e-5`, `max_kl = 2.71e-7`, `top1_agreement = 1.0`, `4,132 MiB` peak VRAM.
+- **Phase 3 block-local distillation (`attn_12` → `gated_deltanet`, 100 steps, `torch-fallback`, `overlap: 0`):** `val_mse` `0.012878 → 0.005487` (**−57.4%**), `val_cosine` `0.978599 → 0.990802` (**−57.0%** gap), **`292.0 MiB`** peak VRAM, `6.68 s` — [docs/experiments/2026-12-22-phase3-transplant-and-distill.md](docs/experiments/2026-12-22-phase3-transplant-and-distill.md).
+
+---
 
 ## Setup
 
-System requirement: `bubblewrap` (`bwrap` on PATH). The evaluation sandbox runs
-model-written Python inside it; without it those tasks score as failed rather
-than running unconfined. On Debian or Ubuntu: `sudo apt install bubblewrap`.
+**Requirements:** Python `3.12` via [`uv`](https://docs.astral.sh/uv/), and `bubblewrap` (`bwrap` on `PATH`) for sandboxed Python execution in evals:
 
 ```bash
-uv sync
-uv run pytest              # everything, including GPU tests
-uv run pytest -m "not gpu" # CPU-only tests
+# Debian / Ubuntu
+sudo apt install bubblewrap
+
+# Install locked dependencies + dev group
+uv sync --group dev
+
+# Run tests
+uv run pytest -m "not gpu" -q  # CPU + sandbox tests
+uv run pytest -m gpu -q        # CUDA tests
 ```
 
-Environment as first built (2026-11-15): Python 3.12, PyTorch 2.15.0 with the
-CUDA 13.4 wheel, transformers 5.23.0, bitsandbytes 0.50.2.
+> **Ubuntu 24.04 AppArmor note:** If `bwrap` fails with unprivileged user-namespace errors, enable them for local development (`sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0`) or configure an AppArmor profile for `/usr/bin/bwrap`.
+>
+> **Optional compiled kernels:** `causal_conv1d` and `flash-linear-attention` (`fla`) are **not** installed by default. Farabi detects availability and stamps `"torch-fallback"` into run provenance automatically — never silently assuming compiled kernels.
 
-## Worked example
+---
 
-The smoke model on the tiny test fixtures (two dev items per suite, so the
-means say only that the harness runs end to end, not how good the model is):
+## Quickstart
 
 ```bash
-uv run farabi eval --model Qwen/Qwen2.5-0.5B-Instruct --precision bf16 \
-  --suites toolcall,sandbox,reasoning --split dev --data-dir tests/eval/fixtures/tiny
-```
+# Inspect registered core plugins as JSON
+uv run farabi plugins list
 
-Report, as printed on 2026-11-15 on the RTX 5070 laptop GPU:
+# Validate a GraphSpec against the 8 GB floor profile before allocating GPU memory
+uv run farabi graph validate \
+  --graph configs/graphs/micro-hybrid-deltanet.yaml \
+  --profile profiles/8gb-laptop.yaml \
+  --mode eval
 
-```json
-{
-  "model": "Qwen/Qwen2.5-0.5B-Instruct@bf16",
-  "split": "dev",
-  "status": "ok",
-  "notes": "",
-  "suites": {
-    "toolcall": {
-      "n": 2,
-      "mean": 1.0
-    },
-    "sandbox": {
-      "n": 2,
-      "mean": 0.0
-    },
-    "reasoning": {
-      "n": 2,
-      "mean": 1.0
-    }
-  },
-  "peak_vram_mib": 1000.8,
-  "tokens_per_s": 47.0,
-  "gpu_hours": 0.0053
-}
-```
+# Build a small reproducible byte-level corpus from repo source (gitignored under data/)
+mkdir -p data
+find src/farabi -name '*.py' | sort | xargs cat > data/scratch_corpus.txt
 
-A held-out run (`--split heldout`) is refused unless `--final` is given, and
-every held-out run is logged to `experiments/heldout_log.jsonl`. How to read
-each field: `docs/smoke-eval-example.md`.
+# Run equal-budget scratch comparisons (fp32 avoids pure-bf16 AdamW weight stalls)
+uv run farabi bench scratch \
+  --graphs configs/graphs/micro-transformer-baseline.yaml,configs/graphs/micro-hybrid-deltanet.yaml \
+  --profile profiles/8gb-laptop.yaml \
+  --data data/scratch_corpus.txt \
+  --steps 100 --minutes 3 --seq-len 128 --batch-size 16 --seed 0 \
+  --device cuda --precision fp32 \
+  --out reports/scratch-compare.json
 
-## Commands
+# Transplant a Qwen2/Llama donor and verify full + decode logit parity
+# (downloads Qwen/Qwen2.5-0.5B-Instruct on first run, ~1 GB bf16; add --local-files-only when already cached)
+uv run farabi transplant \
+  --model Qwen/Qwen2.5-0.5B-Instruct \
+  --profile profiles/8gb-laptop.yaml \
+  --precision bf16 --placement cuda:0 \
+  --license apache-2.0 \
+  --out reports/qwen25-05b-bf16 \
+  --verify-parity --prompt-count 8
 
-```bash
-uv run farabi eval --model <hf-id> --precision <bf16|8bit|4bit> --out reports/<name>.json
-uv run farabi micro --data <text-file> --minutes 20 [--block baseline] [--loops 3]
+# Distill one attention block into gated_deltanet offline from cached activations
+# (--tokenizer reads from the local HF cache populated by the transplant step above)
+uv run farabi distill node \
+  --package reports/qwen25-05b-bf16 \
+  --profile profiles/8gb-laptop.yaml \
+  --node attn_12 --plugin gated_deltanet --kind mixer \
+  --plugin-config '{"d_model":896,"n_heads":14,"head_dim":64}' \
+  --data data/scratch_corpus.txt \
+  --tokenizer Qwen/Qwen2.5-0.5B-Instruct \
+  --steps 100 --seq-len 64 --batch-size 4 --device cuda \
+  --cache-dir reports/cache-attn12 \
+  --out reports/attn12-deltanet.safetensors
+
+# Render experiment leaderboard
 uv run farabi leaderboard
 ```
 
-`--precision` has no default: how weights are held on the GPU is a design
-choice under study. `--out` saves per-item scores, which the paired bootstrap
-needs to compare two runs. A run given `--card` records a `measured` result
-and the hardware it ran on; win, tie or loss comes only from a comparison.
+---
 
-Smoke model for tests: see `docs/smoke-model.md`.
+## Roadmap
+
+- **Next — Phase 4:** `ml_workflow` benchmark suite inside a dedicated `ml_bwrap` sandbox (leaving stdlib `sandbox` untouched), minimal graph-agnostic local agent loop (`farabi.agent`) + HF-free `GraphGenerator`, and portable `farabi export` hardware re-targeting.
+- **Post-beta (`v0.2+`):** Rung 3 end-to-end LoRA/QLoRA healing after block replacement, optional compiled `[kernels]` (`fla`, `causal_conv1d`), additional donor families, and **Phase 5** visual graph frontend (separate spec).
