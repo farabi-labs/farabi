@@ -1,4 +1,4 @@
-"""Ensure core, plugins, and bench have zero imports from transformers or bitsandbytes."""
+"""Ensure core, plugins, profiles, train, and bench have zero imports from transformers or bitsandbytes."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ from pathlib import Path
 
 FORBIDDEN_ROOTS = {"transformers", "bitsandbytes"}
 SRC_FARABI_DIR = Path(__file__).resolve().parents[2] / "src" / "farabi"
-ISOLATED_SUBDIRS = ("core", "plugins", "bench")
+ISOLATED_SUBDIRS = ("core", "plugins", "profiles", "train", "bench")
 
 
 def _imported_roots(tree: ast.AST) -> set[str]:

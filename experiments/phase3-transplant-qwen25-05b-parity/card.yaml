@@ -1,0 +1,51 @@
+id: phase3-transplant-qwen25-05b-parity
+track: explore
+axis: baseline
+rung: measure
+hypothesis: 'Transplanting the locally cached Qwen/Qwen2.5-0.5B-Instruct (Qwen2ForCausalLM,
+  tie_word_embeddings=True, qkv_bias=True, o_bias=False, rope_theta=1e6, 24 layers,
+  hidden_size=896, intermediate_size=4864) into a Farabi GraphSpec package produces
+  ModularModel logits matching HF on 8 fixed prompts (full-seq eval and prefill+1-token
+  decode) within dtype parity thresholds in bf16 on the 8gb-laptop RTX 5070 Laptop
+  GPU while staying under 7,500 MiB total VRAM.
+
+  '
+change: llama_like transplant adapter + token_embed, rope_attn, rms_swiglu, rms_lm_head
+metric: top1_agreement, max_kl, max_abs_diff, decode_top1_agreement
+win_margin: top1_agreement >= 0.99 and max_kl <= 0.01 and max_abs_diff <= 0.25 in
+  bf16 (or documented calibration if 24-layer bf16 matmul rounding differs); total
+  VRAM <= 7500 MiB
+gpu_budget_hours: 0.1
+baseline_id: null
+result:
+  status: measured
+  scores:
+    bf16_max_abs_diff: 0.0
+    bf16_mean_abs_diff: 0.0
+    bf16_max_kl: 0.0
+    bf16_top1_agreement: 1.0
+    bf16_decode_max_abs_diff: 0.26953125
+    bf16_decode_top1_agreement: 1.0
+    fp32_max_abs_diff: 3.147125244140625e-05
+    fp32_mean_abs_diff: 2.4708993107437218e-06
+    fp32_max_kl: 2.70691941750556e-07
+    fp32_top1_agreement: 1.0
+    fp32_decode_max_abs_diff: 3.337860107421875e-05
+    fp32_decode_top1_agreement: 1.0
+    params: 494032768.0
+    weights_mib_bf16: 942.292724609375
+    state_mib_bf16_8k: 96.0
+  peak_vram_mib: 2050.0
+  tokens_per_s: null
+  gpu_hours: 0.0069
+  notes: bf16 full-seq hit bit-exact 0.0 across all 8 prompts and 24 layers (decode_max_abs_diff=0.26953125
+    vs 0.25 default threshold, 1-2 bf16 ULPs between q_len=1 and q_len=T kernels;
+    decode_top1_agreement=1.0). fp32 check (4 prompts, 4132 MiB peak VRAM) passed
+    with max_abs_diff=3.15e-5, decode_max_abs_diff=3.34e-5, max_kl=2.71e-7, top1=1.0.
+    VramMeter idle_context_mib unavailable on WSL2.
+  verified_by: null
+  hardware:
+    gpu: NVIDIA GeForce RTX 5070 Laptop GPU
+    vram_mib: 8123
+    ram_gb: 15.3
+    torch: 2.15.0+cu134

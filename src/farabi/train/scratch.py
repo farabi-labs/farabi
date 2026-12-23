@@ -158,7 +158,7 @@ def _train_inner(
     profile: HardwareProfile,
     emitter: EventEmitter | None,
 ) -> ScratchResult:
-    device = _normalize_device_for_compare(cfg.device)
+    device = torch.device(cfg.device)
     train_data, val_data = _load_bytes(Path(cfg.data_path), cfg.seq_len, cfg.val_fraction)
     torch.manual_seed(cfg.seed)
     gen = torch.Generator().manual_seed(cfg.seed)
@@ -176,7 +176,7 @@ def _train_inner(
         preflight = run_preflight_smoke(
             model,
             sample_tokens,
-            device=str(device),
+            device=cfg.device,
             train_len=len(train_data),
             val_len=len(val_data),
         )

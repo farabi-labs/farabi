@@ -539,3 +539,46 @@ def test_train_graph_scratch_adds_aux_loss_and_reports_kernel_backends(tmp_path,
     step_events = [ev for ev in events if ev["type"] == "step_metrics"]
     assert len(step_events) == 2
     assert step_events[0]["payload"]["aux_loss"] == pytest.approx(4.0, rel=1e-4)
+
+
+def test_train_inner_preserves_bare_cuda_device_for_preflight(tmp_path: Path, monkeypatch) -> None:
+    from contextlib import nullcontext
+
+    import farabi.train.scratch as scratch_mod
+
+    data_path = _synthetic_bytes(tmp_path)
+    spec = _make_cpu_spec(precision="fp32", placement="cuda:0")
+    profile = load_profile(PROFILE_8GB)
+    cfg = ScratchConfig(
+        seq_len=16,
+        batch_size=2,
+        max_steps=0,
+        max_minutes=1.0,
+        seed=0,
+        data_path=data_path,
+        device="cuda",
+    )
+
+    seen: dict[str, object] = {}
+
+    class _FakeModel(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.w = torch.nn.Parameter(torch.ones(1))
+
+        def count_params(self) -> dict[str, int]:
+            return {"distinct": 1, "active_per_token": 1}
+
+    def _fake_preflight(model, sample_tokens, *, device, train_len, val_len):
+        del model, sample_tokens, train_len, val_len
+        seen["device"] = device
+        return {"ok": True, "loss": 1.0, "finite_grads": True}
+
+    monkeypatch.setattr(scratch_mod, "build_model", lambda *a, **kw: _FakeModel())
+    monkeypatch.setattr(scratch_mod, "run_preflight_smoke", _fake_preflight)
+    monkeypatch.setattr(scratch_mod, "gpu_slot", lambda *a, **kw: nullcontext())
+    monkeypatch.setattr(scratch_mod, "_val_loss", lambda *a, **kw: 1.0)
+    monkeypatch.setattr(scratch_mod.torch.cuda, "synchronize", lambda: None)
+
+    scratch_mod._train_inner(spec, cfg, profile=profile, emitter=None)
+    assert seen["device"] == "cuda"

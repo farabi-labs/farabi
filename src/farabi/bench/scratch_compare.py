@@ -58,6 +58,7 @@ def _clone_spec_with_override(spec: GraphSpec, *, precision: str, placement: str
             ro_id: _clone_node_override(ro, precision=precision, placement=placement)
             for ro_id, ro in spec.readouts.items()
         },
+        source_weights=copy.deepcopy(spec.source_weights),
     )
 
 

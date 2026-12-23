@@ -1,0 +1,48 @@
+id: phase3-distill-qwen25-05b-deltanet
+track: explore
+axis: A
+rung: block-local
+hypothesis: 'Replacing a single mid-depth rope_attn node (attn_12) in the transplanted
+  Qwen/Qwen2.5-0.5B-Instruct package with pure-PyTorch gated_deltanet (d_model=896,
+  n_heads=14, head_dim=64, torch-fallback) and distilling offline for 100 steps on
+  disk-cached activations from disjoint code-corpus slices strictly lowers held-out
+  val_mse vs step-0 init and yields finite val_cosine within the 7,500 MiB 8gb-laptop
+  total VRAM budget.
+
+  '
+change: Replace nodes.attn_12 (rope_attn) with gated_deltanet (d_model=896, n_heads=14,
+  torch-fallback) via offline activation-cached block-local distillation
+metric: val_mse, val_cosine
+win_margin: step-100 val_mse < step-0 val_mse; finite val_cosine; peak_vram_mib +
+  idle_context_mib <= 7500 MiB
+gpu_budget_hours: 0.1
+baseline_id: phase3-transplant-qwen25-05b-parity
+result:
+  status: measured
+  scores:
+    step0_val_mse: 0.01287787
+    step0_val_cosine: 0.97859919
+    val_mse: 0.00548686109865588
+    val_cosine: 0.990801512616352
+    train_loss: 0.006995756179094315
+    steps: 100.0
+    train_count: 931.0
+    val_count: 103.0
+    val_tokens: 6592.0
+    overlap: 0.0
+    monotonic_seconds: 6.679320809998899
+    wall_seconds: 6.679323673248291
+  peak_vram_mib: 292.0
+  tokens_per_s: 3832.725022232346
+  gpu_hours: 0.0018553668916663608
+  notes: '1-block 100-step offline distillation proof (attn_12 -> gated_deltanet d_model=896
+    n_heads=14 head_dim=64, fp32 master weights). val_mse dropped 57.4% (0.012878
+    -> 0.005487); residual gap 1-cos dropped 57.0% (0.021401 -> 0.009198). kernel_backends:
+    causal_conv1d=torch-fallback, flash_linear_attention=torch-fallback. Not full
+    end-to-end model healing.'
+  verified_by: null
+  hardware:
+    gpu: NVIDIA GeForce RTX 5070 Laptop GPU
+    vram_mib: 8123
+    ram_gb: 15.3
+    torch: 2.15.0+cu134
