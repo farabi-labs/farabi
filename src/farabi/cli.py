@@ -13,6 +13,8 @@ def build_parser() -> argparse.ArgumentParser:
     _add_graph(sub)
     _add_plugins(sub)
     _add_bench(sub)
+    _add_transplant(sub)
+    _add_distill(sub)
     _add_leaderboard(sub)
     from farabi.micro.train import register_cli
 
@@ -230,6 +232,375 @@ def _bench_scratch(args) -> int:
         out_path=args.out,
     )
     print(json.dumps(rows, indent=2))
+    return 0
+
+
+_PARITY_PROMPTS: tuple[str, ...] = (
+    "The quick brown fox jumps over the lazy dog.",
+    "def fibonacci(n: int) -> int:\n    return n if n < 2 else fibonacci(n - 1) + fibonacci(n - 2)",
+    "Explain why RMSNorm computes variance in float32 before casting back to bfloat16.",
+    "SELECT id, name FROM models WHERE vram_mib <= 7500 ORDER BY score DESC LIMIT 5;",
+    "In 1905, Albert Einstein published papers on the photoelectric effect and special relativity.",
+    "Write a concise checklist for validating a machine learning train/validation split.",
+    "The sum of angles in a Euclidean triangle is 180 degrees.",
+    "import json\nfrom pathlib import Path\n\ndef load_cfg(p: Path) -> dict:\n    return json.loads(p.read_text())",
+)
+
+
+def _add_transplant(sub) -> None:
+    p = sub.add_parser(
+        "transplant",
+        help="export a Llama/Qwen2 HF donor checkpoint into a Farabi graph package",
+    )
+    p.add_argument("--model", required=True, help="Hugging Face model id or local path")
+    p.add_argument("--profile", type=Path, required=True, help="path to HardwareProfile YAML file")
+    p.add_argument(
+        "--precision",
+        required=True,
+        choices=["bf16", "fp32"],
+        help="export weight precision",
+    )
+    p.add_argument("--placement", required=True, help="node placement (e.g. cuda:0, cpu)")
+    p.add_argument("--out", type=Path, required=True, help="output package directory")
+    p.add_argument("--license", default=None, help="optional explicit license string")
+    p.add_argument(
+        "--verify-parity",
+        action="store_true",
+        help="verify HF-vs-ModularModel full and incremental-decode logit parity",
+    )
+    p.add_argument(
+        "--local-files-only",
+        action="store_true",
+        help="forbid network downloads when loading donor files",
+    )
+    p.add_argument(
+        "--prompt-count",
+        type=int,
+        default=4,
+        help="number of deterministic prompts for --verify-parity (default: 4)",
+    )
+    p.set_defaults(func=_transplant)
+
+
+def _transplant(args) -> int:
+    from dataclasses import asdict
+    import gc
+
+    from farabi.adapters import transplant_hf_model
+    from farabi.core.graph import load_graph_spec, validate_graph_with_estimate
+    from farabi.plugins import register_builtin_plugins
+    from farabi.profiles import load_profile
+
+    if args.verify_parity and args.prompt_count < 1:
+        print("farabi transplant: --prompt-count must be >= 1", file=sys.stderr)
+        return 2
+
+    register_builtin_plugins()
+    profile = load_profile(args.profile)
+    pkg_dir = transplant_hf_model(
+        args.model,
+        out_dir=args.out,
+        profile=profile,
+        precision=args.precision,
+        placement=args.placement,
+        license=args.license,
+        local_files_only=args.local_files_only,
+    )
+
+    spec = load_graph_spec(pkg_dir / "graph.yaml")
+    errors, est = validate_graph_with_estimate(spec, profile, mode="eval")
+    provenance_path = pkg_dir / "provenance.json"
+    provenance = (
+        json.loads(provenance_path.read_text(encoding="utf-8"))
+        if provenance_path.is_file()
+        else None
+    )
+
+    estimate_dict = None
+    if est is not None:
+        estimate_dict = {
+            "weights_mib": est.weights_mib,
+            "state_mib": est.state_mib,
+            "transient_mib": est.transient_mib,
+            "idle_context_mib": est.idle_context_mib,
+            "total_estimated_mib": est.total_estimated_mib,
+            "fits": est.fits,
+        }
+
+    payload: dict[str, object] = {
+        "package_dir": str(pkg_dir),
+        "valid": not errors,
+        "errors": errors,
+        "estimate": estimate_dict,
+        "provenance": provenance,
+    }
+
+    if not args.verify_parity:
+        print(json.dumps(payload, indent=2))
+        return 0 if not errors else 1
+
+    import torch
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    from farabi.adapters import load_graph_package, verify_logit_parity
+    from farabi.gpu.meter import VramMeter
+    from farabi.gpu.queue import gpu_slot
+
+    tokenizer = AutoTokenizer.from_pretrained(
+        args.model, local_files_only=args.local_files_only
+    )
+    token_batches = []
+    for i in range(args.prompt_count):
+        prompt = _PARITY_PROMPTS[i % len(_PARITY_PROMPTS)]
+        ids = tokenizer.encode(prompt, add_special_tokens=True)
+        if len(ids) < 2:
+            raise ValueError(f"Parity prompt {i} tokenized to fewer than 2 tokens: {ids!r}")
+        token_batches.append(torch.tensor([ids], dtype=torch.long))
+
+    torch_dtype = torch.bfloat16 if args.precision == "bf16" else torch.float32
+    target_device = torch.device(args.placement)
+    on_cuda = target_device.type == "cuda"
+
+    def _run_parity():
+        meter = VramMeter()
+        hf_model = None
+        modular_model = None
+        try:
+            with meter:
+                modular_model = load_graph_package(pkg_dir, profile=profile, mode="eval")
+                hf_model = AutoModelForCausalLM.from_pretrained(
+                    args.model,
+                    dtype=torch_dtype,
+                    local_files_only=args.local_files_only,
+                ).to(target_device)
+                hf_model.eval()
+                report = verify_logit_parity(
+                    hf_model,
+                    modular_model,
+                    token_batches,
+                    dtype=args.precision,
+                    check_decode=True,
+                )
+        finally:
+            del hf_model
+            del modular_model
+            gc.collect()
+            if on_cuda and torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        return report, meter
+
+    if on_cuda:
+        with gpu_slot(f"parity:{spec.id}"):
+            report, meter = _run_parity()
+    else:
+        report, meter = _run_parity()
+
+    payload["parity"] = asdict(report)
+    payload["peak_vram_mib"] = meter.peak_mib if on_cuda else 0.0
+    payload["idle_context_mib"] = meter.idle_context_mib if on_cuda else 0.0
+    payload["total_estimated_mib"] = meter.total_estimated_mib if on_cuda else 0.0
+    print(json.dumps(payload, indent=2))
+    return 0 if (not errors and report.passed) else 1
+
+
+def _chunk_token_stream(tokens, seq_len: int, batch_size: int) -> list:
+    import torch
+
+    n_windows = len(tokens) // seq_len
+    if n_windows < 1:
+        return []
+    rows = tokens[: n_windows * seq_len].view(n_windows, seq_len)
+    return [rows[i : i + batch_size] for i in range(0, n_windows, batch_size)]
+
+
+def _add_distill(sub) -> None:
+    p = sub.add_parser("distill", help="offline activation-cached distillation commands")
+    distill_sub = p.add_subparsers(dest="distill_command", required=True)
+    pn = distill_sub.add_parser(
+        "node",
+        help="cache donor node activations and distill a replacement plugin offline",
+    )
+    pn.add_argument("--package", type=Path, required=True, help="exported graph package directory")
+    pn.add_argument("--profile", type=Path, required=True, help="path to HardwareProfile YAML file")
+    pn.add_argument("--node", required=True, help="node id in the donor graph to distill")
+    pn.add_argument("--plugin", required=True, help="replacement plugin name")
+    pn.add_argument("--kind", required=True, help="replacement plugin kind")
+    pn.add_argument(
+        "--plugin-config",
+        required=True,
+        help="JSON object string specifying replacement plugin config",
+    )
+    pn.add_argument("--data", type=Path, required=True, help="text corpus file")
+    pn.add_argument("--steps", type=int, required=True, help="max distillation steps")
+    pn.add_argument("--seq-len", type=int, required=True, help="sequence length per sample")
+    pn.add_argument("--batch-size", type=int, required=True, help="batch size")
+    pn.add_argument("--device", required=True, help="student training device (cpu, cuda, cuda:0)")
+    pn.add_argument("--cache-dir", type=Path, required=True, help="activation cache directory")
+    pn.add_argument("--out", type=Path, required=True, help="output .safetensors weights path")
+    pn.add_argument("--events", type=Path, default=None, help="optional JSONL events path")
+    pn.add_argument("--lr", type=float, default=1e-3, help="learning rate (default: 1e-3)")
+    pn.add_argument(
+        "--cosine-weight",
+        type=float,
+        default=0.1,
+        help="weight for (1 - cosine_similarity) loss term (default: 0.1)",
+    )
+    pn.add_argument("--seed", type=int, default=0, help="random seed (default: 0)")
+    pn.add_argument(
+        "--max-minutes",
+        type=float,
+        default=10.0,
+        help="max monotonic training minutes (default: 10.0)",
+    )
+    pn.add_argument(
+        "--cache-dtype",
+        choices=["fp32", "bf16", "fp16"],
+        default="bf16",
+        help="dtype used for CPU activation cache (default: bf16)",
+    )
+    pn.add_argument(
+        "--val-fraction",
+        type=float,
+        default=0.1,
+        help="fraction of token stream reserved for validation (default: 0.1)",
+    )
+    pn.add_argument(
+        "--tokenizer",
+        default=None,
+        help="optional local HF tokenizer id/path (defaults to raw UTF-8 byte IDs)",
+    )
+    pn.set_defaults(func=_distill_node)
+
+
+def _distill_node(args) -> int:
+    import gc
+
+    import numpy as np
+    import torch
+
+    from farabi.adapters.package import load_graph_package
+    from farabi.core.graph import load_graph_spec
+    from farabi.gpu.queue import gpu_slot
+    from farabi.profiles import load_profile
+    from farabi.train.distill import (
+        DistillConfig,
+        cache_node_activations,
+        distill_node_local,
+    )
+
+    plugin_config = json.loads(args.plugin_config)
+    if not isinstance(plugin_config, dict):
+        print("farabi distill node: --plugin-config must be a JSON object", file=sys.stderr)
+        return 2
+    if args.seq_len < 1 or args.batch_size < 1:
+        print("farabi distill node: --seq-len and --batch-size must be >= 1", file=sys.stderr)
+        return 2
+    if not (0.0 < args.val_fraction < 1.0):
+        print("farabi distill node: --val-fraction must be in (0, 1)", file=sys.stderr)
+        return 2
+
+    if args.tokenizer is not None:
+        from transformers import AutoTokenizer
+
+        tokenizer = AutoTokenizer.from_pretrained(args.tokenizer, local_files_only=True)
+        text = args.data.read_text(encoding="utf-8")
+        ids = tokenizer.encode(text, add_special_tokens=False)
+        tokens = torch.tensor(ids, dtype=torch.long)
+    else:
+        raw = np.fromfile(args.data, dtype=np.uint8)
+        tokens = torch.from_numpy(raw).long()
+
+    spec = load_graph_spec(args.package / "graph.yaml")
+    vocab_size = spec.encoder.config.get("vocab_size")
+    if isinstance(vocab_size, int) and len(tokens) > 0:
+        max_tok = int(tokens.max().item())
+        if max_tok >= vocab_size:
+            raise ValueError(
+                f"Token ID {max_tok} exceeds package vocab_size {vocab_size}; "
+                "pass --tokenizer matching the donor model"
+            )
+
+    val_len = max(int(len(tokens) * args.val_fraction), args.seq_len)
+    split = len(tokens) - val_len
+    if split < args.seq_len:
+        raise ValueError(
+            f"{args.data}: {len(tokens)} tokens is too small for seq_len {args.seq_len}"
+        )
+
+    # Strictly disjoint slices: train is [0, split), val is [split, len(tokens)).
+    train_batches = _chunk_token_stream(tokens[:split], args.seq_len, args.batch_size)
+    val_batches = _chunk_token_stream(tokens[split:], args.seq_len, args.batch_size)
+    if not train_batches or not val_batches:
+        raise ValueError("Corpus produced empty train or validation batches")
+
+    profile = load_profile(args.profile)
+    donor_placements = [spec.encoder.placement]
+    donor_placements.extend(node.placement for node in spec.nodes.values())
+    donor_placements.extend(ro.placement for ro in spec.readouts.values())
+    if spec.memory is not None:
+        donor_placements.append(spec.memory.placement)
+    donor_on_cuda = any(torch.device(p).type == "cuda" for p in donor_placements)
+
+    def _run_cache() -> None:
+        donor = None
+        try:
+            donor = load_graph_package(args.package, profile=profile, mode="eval")
+            cache_node_activations(
+                donor,
+                args.node,
+                train_batches,
+                val_batches,
+                out_dir=args.cache_dir,
+                cache_dtype=args.cache_dtype,
+            )
+        finally:
+            del donor
+            gc.collect()
+            if donor_on_cuda and torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+    if donor_on_cuda:
+        with gpu_slot(f"cache:{args.node}"):
+            _run_cache()
+    else:
+        _run_cache()
+
+    cfg = DistillConfig(
+        node_id=args.node,
+        replacement_plugin=args.plugin,
+        replacement_kind=args.kind,
+        replacement_config=plugin_config,
+        max_steps=args.steps,
+        batch_size=args.batch_size,
+        lr=args.lr,
+        cosine_weight=args.cosine_weight,
+        seed=args.seed,
+        device=args.device,
+        max_minutes=args.max_minutes,
+    )
+    result = distill_node_local(
+        args.cache_dir,
+        cfg,
+        out_weights_path=args.out,
+        profile=profile,
+        events_path=args.events,
+    )
+    payload = {
+        "node_id": result.node_id,
+        "replacement_plugin": result.replacement_plugin,
+        "train_loss": result.train_loss,
+        "val_mse": result.val_mse,
+        "val_cosine": result.val_cosine,
+        "steps": result.steps,
+        "wall_seconds": result.wall_seconds,
+        "monotonic_seconds": result.monotonic_seconds,
+        "peak_vram_mib": result.peak_vram_mib,
+        "idle_context_mib": result.idle_context_mib,
+        "total_estimated_mib": result.total_estimated_mib,
+        "kernel_backends": result.kernel_backends,
+        "weights_path": str(result.weights_path),
+    }
+    print(json.dumps(payload, indent=2))
     return 0
 
 
