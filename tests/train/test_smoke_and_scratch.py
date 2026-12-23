@@ -224,6 +224,24 @@ def test_train_graph_scratch_emits_events_and_records_distinct_and_active_params
     assert "wall_seconds" in card.result.scores
     assert "monotonic_seconds" in card.result.scores
     assert card.result.hardware is not None
+    assert card.result.notes is not None
+    assert "kernel_backends" in card.result.notes
+    assert "causal_conv1d=" in card.result.notes
+    assert "flash_linear_attention=" in card.result.notes
+
+
+def test_check_device_placement_normalizes_cuda_index() -> None:
+    from farabi.train.scratch import _check_device_placement
+
+    cuda_spec = _make_cpu_spec(precision="bf16", placement="cuda:0")
+    # Bare "cuda" matches "cuda:0".
+    _check_device_placement(cuda_spec, "cuda")
+    _check_device_placement(cuda_spec, "cuda:0")
+
+    with pytest.raises(ValueError, match="cpu"):
+        _check_device_placement(cuda_spec, "cpu")
+    with pytest.raises(ValueError, match="cuda:1"):
+        _check_device_placement(cuda_spec, "cuda:1")
 
 
 def test_train_graph_scratch_rejects_invalid_graph_before_training(tmp_path):
@@ -385,3 +403,60 @@ def test_train_graph_scratch_raises_on_nonfinite_step_loss(tmp_path, monkeypatch
     types = [ev["type"] for ev in events]
     assert "step_metrics" not in types
     assert "run_failed" in types
+
+
+def test_train_graph_scratch_adds_aux_loss_and_reports_kernel_backends(tmp_path, monkeypatch):
+    import farabi.train.scratch as scratch_mod
+
+    data_path = _synthetic_bytes(tmp_path)
+    events_path = tmp_path / "events.jsonl"
+    spec = _make_cpu_spec()
+    profile = load_profile(PROFILE_8GB)
+
+    real_build_model = scratch_mod.build_model
+
+    class _AuxWrapper(torch.nn.Module):
+        def __init__(self, inner: torch.nn.Module) -> None:
+            super().__init__()
+            self.inner = inner
+            self.aux_scale = torch.nn.Parameter(torch.tensor(2.0))
+            self.last_aux_loss: torch.Tensor | None = None
+
+        def forward(self, x, state, ctx):
+            y, s = self.inner(x, state, ctx)
+            self.last_aux_loss = self.aux_scale.pow(2)
+            return y, s
+
+    captured_models = []
+
+    def _wrapped_build_model(*args, **kwargs):
+        m = real_build_model(*args, **kwargs)
+        m.nodes["mlp_0"] = _AuxWrapper(m.nodes["mlp_0"])
+        captured_models.append(m)
+        return m
+
+    monkeypatch.setattr(scratch_mod, "build_model", _wrapped_build_model)
+
+    cfg = ScratchConfig(
+        seq_len=16,
+        batch_size=4,
+        max_steps=2,
+        max_minutes=1.0,
+        seed=0,
+        data_path=data_path,
+        device="cpu",
+        aux_loss_weight=0.25,
+    )
+    res = train_graph_scratch(spec, cfg, profile=profile, events_path=events_path)
+
+    assert isinstance(res.kernel_backends, dict)
+    assert "causal_conv1d" in res.kernel_backends
+    assert "flash_linear_attention" in res.kernel_backends
+
+    # aux_scale is only connected to last_aux_loss; descent moves it below 2.0.
+    assert captured_models[0].nodes["mlp_0"].aux_scale.item() < 2.0
+
+    events = [json.loads(line) for line in events_path.read_text(encoding="utf-8").splitlines()]
+    step_events = [ev for ev in events if ev["type"] == "step_metrics"]
+    assert len(step_events) == 2
+    assert step_events[0]["payload"]["aux_loss"] == pytest.approx(4.0, rel=1e-4)

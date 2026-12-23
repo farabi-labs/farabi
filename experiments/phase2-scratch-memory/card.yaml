@@ -1,0 +1,38 @@
+id: phase2-scratch-memory
+track: explore
+axis: A
+rung: micro
+hypothesis: Augmenting the 4-layer GQA Transformer baseline with O(1) slot_working_memory
+  (16 slots, 4 heads) trains stably in fp32 within 7,500 MiB VRAM and achieves comparable
+  or lower 100-step val_loss than the memory-free baseline.
+change: micro-memory-augmented GraphSpec (4x softmax_attn + 4x gelu mlp + slot_working_memory
+  16 slots / 4 heads, tied byte lm_head) trained for 100 steps at seq_len=128, batch_size=16,
+  seed=0 in fp32.
+metric: val_loss
+win_margin: val_loss <= baseline - 0.02 (smoke threshold; not a converged scaling
+  law)
+gpu_budget_hours: 0.1
+baseline_id: phase2-scratch-baseline
+result:
+  status: measured
+  scores:
+    val_loss: 2.5084400177001953
+    params: 908544.0
+    distinct_params: 908544.0
+    active_per_token: 941312.0
+    steps: 100.0
+    wall_seconds: 11.180205821990967
+    monotonic_seconds: 11.180204477001098
+  peak_vram_mib: 276.0
+  tokens_per_s: 18318.090730925
+  gpu_hours: 0.003105612354722527
+  notes: '100-step fp32 architectural smoke comparison on data/scratch_corpus.txt
+    (not a converged scaling law); graph_id=micro-memory-augmented; kernel_backends={''causal_conv1d'':
+    ''torch-fallback'', ''flash_linear_attention'': ''torch-fallback''}; active_per_token
+    follows count_params() convention (tied lm_head +32768; MoE counts all n_experts).'
+  verified_by: null
+  hardware:
+    gpu: NVIDIA GeForce RTX 5070 Laptop GPU
+    vram_mib: 8123
+    ram_gb: 15.3
+    torch: 2.15.0+cu134

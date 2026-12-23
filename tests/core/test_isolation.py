@@ -1,4 +1,4 @@
-"""Ensure farabi.core has zero imports from transformers or bitsandbytes."""
+"""Ensure core, plugins, and bench have zero imports from transformers or bitsandbytes."""
 
 from __future__ import annotations
 
@@ -6,7 +6,8 @@ import ast
 from pathlib import Path
 
 FORBIDDEN_ROOTS = {"transformers", "bitsandbytes"}
-CORE_DIR = Path(__file__).resolve().parents[2] / "src" / "farabi" / "core"
+SRC_FARABI_DIR = Path(__file__).resolve().parents[2] / "src" / "farabi"
+ISOLATED_SUBDIRS = ("core", "plugins", "bench")
 
 
 def _imported_roots(tree: ast.AST) -> set[str]:
@@ -20,15 +21,21 @@ def _imported_roots(tree: ast.AST) -> set[str]:
     return roots
 
 
-def test_core_has_no_hf_or_bnb_imports() -> None:
-    py_files = sorted(CORE_DIR.rglob("*.py"))
-    assert py_files, f"No Python files found under {CORE_DIR}"
-
+def test_core_plugins_bench_have_no_hf_or_bnb_imports() -> None:
     violations: dict[str, list[str]] = {}
-    for py_file in py_files:
-        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
-        bad = sorted(_imported_roots(tree) & FORBIDDEN_ROOTS)
-        if bad:
-            violations[str(py_file.relative_to(CORE_DIR))] = bad
+    scanned_any = False
+    for subdir in ISOLATED_SUBDIRS:
+        target_dir = SRC_FARABI_DIR / subdir
+        if not target_dir.exists():
+            continue
+        py_files = sorted(target_dir.rglob("*.py"))
+        assert py_files, f"No Python files found under {target_dir}"
+        scanned_any = True
+        for py_file in py_files:
+            tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+            bad = sorted(_imported_roots(tree) & FORBIDDEN_ROOTS)
+            if bad:
+                violations[str(py_file.relative_to(SRC_FARABI_DIR))] = bad
 
-    assert not violations, f"Forbidden imports in src/farabi/core/: {violations}"
+    assert scanned_any
+    assert not violations, f"Forbidden imports in isolated packages: {violations}"

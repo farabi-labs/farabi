@@ -1,0 +1,82 @@
+schema_version: 1
+id: micro-looped-transformer
+description: 2 unique causal GQA Transformer blocks looped 2x via damped_loop (damping=0.5, cache_policy=per_loop) on 8 GB VRAM.
+license: MIT
+origin: scratch
+target_profile: 8gb-laptop
+
+encoder:
+  plugin: byte
+  kind: encoder
+  precision: bf16
+  placement: cuda:0
+  config:
+    vocab_size: 256
+    d_model: 128
+    max_seq_len: 8192
+
+nodes:
+  attn_0:
+    plugin: softmax_attn
+    kind: mixer
+    precision: bf16
+    placement: cuda:0
+    config:
+      d_model: 128
+      n_heads: 4
+      n_kv_heads: 2
+      bias: false
+  mlp_0:
+    plugin: mlp
+    kind: channel
+    precision: bf16
+    placement: cuda:0
+    config:
+      d_model: 128
+      expansion: 4
+      activation: gelu
+  attn_1:
+    plugin: softmax_attn
+    kind: mixer
+    precision: bf16
+    placement: cuda:0
+    config:
+      d_model: 128
+      n_heads: 4
+      n_kv_heads: 2
+      bias: false
+  mlp_1:
+    plugin: mlp
+    kind: channel
+    precision: bf16
+    placement: cuda:0
+    config:
+      d_model: 128
+      expansion: 4
+      activation: gelu
+
+depth_schedule:
+  plugin: damped_loop
+  kind: depth
+  config:
+    loops: 2
+    damping: 0.5
+    cache_policy: per_loop
+  steps:
+    - attn_0
+    - mlp_0
+    - attn_1
+    - mlp_1
+
+memory: null
+
+readouts:
+  lm_head:
+    plugin: lm_head
+    kind: readout
+    precision: bf16
+    placement: cuda:0
+    config:
+      d_model: 128
+      vocab_size: 256
+      tied_from: encoder.embed.weight

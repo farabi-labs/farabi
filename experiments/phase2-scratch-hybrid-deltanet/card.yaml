@@ -1,0 +1,39 @@
+id: phase2-scratch-hybrid-deltanet
+track: explore
+axis: A
+rung: micro
+hypothesis: Replacing 3 of 4 softmax_attn mixers with gated_deltanet (3:1 hybrid)
+  and SwiGLU MLPs matches or improves 100-step byte-level val_loss relative to the
+  pure-attention baseline while demonstrating dual-mode execution with pure-PyTorch
+  torch-fallback kernels.
+change: micro-hybrid-deltanet GraphSpec (3x gated_deltanet + 1x softmax_attn + 4x
+  swiglu mlp, sequential schedule, tied byte lm_head) trained for 100 steps at seq_len=128,
+  batch_size=16, seed=0 in fp32.
+metric: val_loss
+win_margin: val_loss <= baseline - 0.05 (smoke threshold; not a converged scaling
+  law)
+gpu_budget_hours: 0.1
+baseline_id: phase2-scratch-baseline
+result:
+  status: measured
+  scores:
+    val_loss: 2.3116999864578247
+    params: 1070336.0
+    distinct_params: 1070336.0
+    active_per_token: 1103104.0
+    steps: 100.0
+    wall_seconds: 25.648682594299316
+    monotonic_seconds: 25.648680874001002
+  peak_vram_mib: 470.0
+  tokens_per_s: 7984.816100526917
+  gpu_hours: 0.0071246335761113895
+  notes: '100-step fp32 architectural smoke comparison on data/scratch_corpus.txt
+    (not a converged scaling law); graph_id=micro-hybrid-deltanet; kernel_backends={''causal_conv1d'':
+    ''torch-fallback'', ''flash_linear_attention'': ''torch-fallback''}; active_per_token
+    follows count_params() convention (tied lm_head +32768; MoE counts all n_experts).'
+  verified_by: null
+  hardware:
+    gpu: NVIDIA GeForce RTX 5070 Laptop GPU
+    vram_mib: 8123
+    ram_gb: 15.3
+    torch: 2.15.0+cu134

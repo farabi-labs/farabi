@@ -1,0 +1,38 @@
+id: phase2-scratch-moe
+track: explore
+axis: D
+rung: micro
+hypothesis: Replacing dense GELU MLPs with sparse routed MoE (4 experts, top-2, SwiGLU,
+  load-balance aux_loss weight 0.01) trains stably in fp32 on CUDA and achieves equal
+  or lower 100-step val_loss than the dense baseline.
+change: micro-moe-sparse GraphSpec (4x softmax_attn + 4x moe_routed with 4 experts
+  top-2, expert_expansion=1, swiglu, tied byte lm_head) trained for 100 steps at seq_len=128,
+  batch_size=16, seed=0 in fp32.
+metric: val_loss
+win_margin: val_loss <= baseline - 0.05 (smoke threshold; not a converged scaling
+  law)
+gpu_budget_hours: 0.1
+baseline_id: phase2-scratch-baseline
+result:
+  status: measured
+  scores:
+    val_loss: 2.6502718329429626
+    params: 1020160.0
+    distinct_params: 1020160.0
+    active_per_token: 1052928.0
+    steps: 100.0
+    wall_seconds: 1.731349229812622
+    monotonic_seconds: 1.7313478249998298
+  peak_vram_mib: 174.0
+  tokens_per_s: 118289.34489233562
+  gpu_hours: 0.00048092995138884157
+  notes: '100-step fp32 architectural smoke comparison on data/scratch_corpus.txt
+    (not a converged scaling law); graph_id=micro-moe-sparse; kernel_backends={''causal_conv1d'':
+    ''torch-fallback'', ''flash_linear_attention'': ''torch-fallback''}; active_per_token
+    follows count_params() convention (tied lm_head +32768; MoE counts all n_experts).'
+  verified_by: null
+  hardware:
+    gpu: NVIDIA GeForce RTX 5070 Laptop GPU
+    vram_mib: 8123
+    ram_gb: 15.3
+    torch: 2.15.0+cu134

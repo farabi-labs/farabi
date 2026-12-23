@@ -1,5 +1,7 @@
-"""Baseline channel mixer plugins."""
+"""Baseline and sparse/routed channel mixer plugins."""
 
 from farabi.plugins.channels.mlp import DenseMLP
+from farabi.plugins.channels.moe_routed import MoERoutedMLP
+from farabi.plugins.channels.sparse_topk import SparseTopKMLP
 
-__all__ = ["DenseMLP"]
+__all__ = ["DenseMLP", "MoERoutedMLP", "SparseTopKMLP"]

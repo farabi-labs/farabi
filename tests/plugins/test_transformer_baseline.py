@@ -168,6 +168,20 @@ def test_byte_encoder_positions_match_incremental() -> None:
         enc(tokens[:, :1], 64, ExecContext(mode="decode", seq_len=1))
 
 
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"embed_scale": 0.0},
+        {"embed_scale": -1.0},
+        {"init_std": True},
+        {"embed_scale": False},
+    ],
+)
+def test_byte_encoder_rejects_invalid_scale_and_bool_args(kwargs: dict) -> None:
+    with pytest.raises(ValueError):
+        ByteEncoder(vocab_size=256, d_model=32, max_seq_len=64, **kwargs)
+
+
 def test_modular_model_initial_ce_loss_near_ln_vocab() -> None:
     from farabi.core.graph import build_model
     from farabi.micro.blocks import build_baseline_graph_spec
@@ -271,8 +285,11 @@ def test_register_builtin_plugins_idempotent() -> None:
 
     local = PluginRegistry()
     register_builtin_plugins(local)
+    first_keys = {(entry["kind"], entry["name"]) for entry in local.describe()}
     register_builtin_plugins(local)
-    assert {(entry["kind"], entry["name"]) for entry in local.describe()} == expected
+    second_keys = {(entry["kind"], entry["name"]) for entry in local.describe()}
+    assert second_keys == first_keys
+    assert expected.issubset(second_keys)
 
     _, attn_factory = local.get("mixer", "softmax_attn")
     assert isinstance(attn_factory(d_model=32, n_heads=4, n_kv_heads=2), SoftmaxAttention)
