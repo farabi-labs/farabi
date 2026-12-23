@@ -10,18 +10,23 @@ from farabi.core.contracts import PluginMeta
 from farabi.core.registry import REGISTRY, NodeMemoryEstimator, NodeMemoryHint, PluginRegistry
 from farabi.plugins.channels.mlp import DenseMLP
 from farabi.plugins.channels.moe_routed import MoERoutedMLP
+from farabi.plugins.channels.rms_swiglu import RMSSwiGLUMLP
 from farabi.plugins.channels.sparse_topk import SparseTopKMLP
 from farabi.plugins.depth.adaptive_halt import AdaptiveHaltSchedule
 from farabi.plugins.depth.damped_loop import DampedLoopSchedule
 from farabi.plugins.depth.sequential import SequentialSchedule
 from farabi.plugins.encoders.byte import ByteEncoder
+from farabi.plugins.encoders.token_embed import TokenEmbedEncoder
 from farabi.plugins.memory.slot_memory import SlotWorkingMemory
 from farabi.plugins.mixers.causal_conv import CausalConv1dMixer
 from farabi.plugins.mixers.gated_deltanet import GatedDeltaNetMixer
+from farabi.plugins.mixers.rope_attn import RoPEAttention
 from farabi.plugins.mixers.sliding_attn import SlidingWindowAttention
 from farabi.plugins.mixers.softmax_attn import SoftmaxAttention
+from farabi.plugins.norms import RMSNorm
 from farabi.plugins.readouts.halt_head import HaltUncertaintyReadout
 from farabi.plugins.readouts.lm_head import LMHead
+from farabi.plugins.readouts.rms_lm_head import RMSLMHead
 from farabi.profiles import BYTES_PER_PARAM
 
 
@@ -31,6 +36,110 @@ def _is_positive_int(value: Any) -> bool:
 
 def _is_non_negative_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def _estimate_token_embed(cfg: Mapping[str, Any], precision: str) -> NodeMemoryHint:
+    del precision
+    vocab_size = cfg.get("vocab_size")
+    d_model = cfg.get("d_model")
+    if not (_is_positive_int(vocab_size) and _is_positive_int(d_model)):
+        raise ValueError(
+            f"invalid encoder/token_embed config for estimation: "
+            f"vocab_size={vocab_size!r}, d_model={d_model!r}"
+        )
+    return NodeMemoryHint(param_count=float(vocab_size * d_model), state_bytes_per_token=0.0)
+
+
+def _estimate_rope_attn(cfg: Mapping[str, Any], precision: str) -> NodeMemoryHint:
+    d_model = cfg.get("d_model")
+    n_heads = cfg.get("n_heads")
+    n_kv_heads = cfg.get("n_kv_heads")
+    kv_heads = n_heads if n_kv_heads is None else n_kv_heads
+    head_dim = cfg.get("head_dim")
+    qkv_bias = bool(cfg.get("qkv_bias", False))
+    o_bias = bool(cfg.get("o_bias", False))
+    rope_theta = cfg.get("rope_theta", 10000.0)
+    rms_norm_eps = cfg.get("rms_norm_eps", 1e-6)
+    if not (_is_positive_int(d_model) and _is_positive_int(n_heads) and _is_positive_int(kv_heads)):
+        raise ValueError(
+            f"invalid mixer/rope_attn config for estimation: "
+            f"d_model={d_model!r}, n_heads={n_heads!r}, n_kv_heads={kv_heads!r}"
+        )
+    if n_heads % kv_heads != 0:
+        raise ValueError(f"n_heads={n_heads} must be divisible by n_kv_heads={kv_heads}")
+    if head_dim is None:
+        if d_model % n_heads != 0:
+            raise ValueError(f"d_model={d_model} must be divisible by n_heads={n_heads}")
+        resolved_head_dim = d_model // n_heads
+    else:
+        if not _is_positive_int(head_dim):
+            raise ValueError(
+                f"invalid mixer/rope_attn config for estimation: head_dim={head_dim!r}"
+            )
+        resolved_head_dim = head_dim
+    if resolved_head_dim % 2 != 0:
+        raise ValueError(
+            f"head_dim must be even for rotate_half RoPE, got {resolved_head_dim}"
+        )
+    if not _is_finite_number(rope_theta) or float(rope_theta) <= 0.0:
+        raise ValueError(
+            f"invalid mixer/rope_attn config for estimation: rope_theta={rope_theta!r}"
+        )
+    if not _is_finite_number(rms_norm_eps) or float(rms_norm_eps) <= 0.0:
+        raise ValueError(
+            f"invalid mixer/rope_attn config for estimation: rms_norm_eps={rms_norm_eps!r}"
+        )
+    q_out = n_heads * resolved_head_dim
+    kv_out = kv_heads * resolved_head_dim
+    params = d_model + d_model * q_out + 2 * d_model * kv_out + q_out * d_model
+    if qkv_bias:
+        params += q_out + 2 * kv_out
+    if o_bias:
+        params += d_model
+    prec = precision.strip() if isinstance(precision, str) else ""
+    elem_bytes = BYTES_PER_PARAM.get(prec, 0.0)
+    state_bpt = 2.0 * kv_heads * resolved_head_dim * elem_bytes
+    return NodeMemoryHint(param_count=float(params), state_bytes_per_token=state_bpt)
+
+
+def _estimate_rms_swiglu(cfg: Mapping[str, Any], precision: str) -> NodeMemoryHint:
+    del precision
+    d_model = cfg.get("d_model")
+    intermediate_size = cfg.get("intermediate_size")
+    rms_norm_eps = cfg.get("rms_norm_eps", 1e-6)
+    if not (_is_positive_int(d_model) and _is_positive_int(intermediate_size)):
+        raise ValueError(
+            f"invalid channel/rms_swiglu config for estimation: "
+            f"d_model={d_model!r}, intermediate_size={intermediate_size!r}"
+        )
+    if not _is_finite_number(rms_norm_eps) or float(rms_norm_eps) <= 0.0:
+        raise ValueError(
+            f"invalid channel/rms_swiglu config for estimation: rms_norm_eps={rms_norm_eps!r}"
+        )
+    params = d_model + 3 * d_model * intermediate_size
+    return NodeMemoryHint(param_count=float(params), state_bytes_per_token=0.0)
+
+
+def _estimate_rms_lm_head(cfg: Mapping[str, Any], precision: str) -> NodeMemoryHint:
+    del precision
+    d_model = cfg.get("d_model")
+    vocab_size = cfg.get("vocab_size")
+    rms_norm_eps = cfg.get("rms_norm_eps", 1e-6)
+    if not (_is_positive_int(d_model) and _is_positive_int(vocab_size)):
+        raise ValueError(
+            f"invalid readout/rms_lm_head config for estimation: "
+            f"d_model={d_model!r}, vocab_size={vocab_size!r}"
+        )
+    if not _is_finite_number(rms_norm_eps) or float(rms_norm_eps) <= 0.0:
+        raise ValueError(
+            f"invalid readout/rms_lm_head config for estimation: rms_norm_eps={rms_norm_eps!r}"
+        )
+    tied_from = cfg.get("tied_from")
+    if isinstance(tied_from, str) and tied_from.strip():
+        params = d_model
+    else:
+        params = d_model + vocab_size * d_model
+    return NodeMemoryHint(param_count=float(params), state_bytes_per_token=0.0)
 
 
 def _estimate_byte(cfg: Mapping[str, Any], precision: str) -> NodeMemoryHint:
@@ -375,6 +484,58 @@ def _estimate_lm_head(cfg: Mapping[str, Any], precision: str) -> NodeMemoryHint:
 _BUILTIN_PLUGINS: tuple[tuple[PluginMeta, Callable[..., Any], NodeMemoryEstimator | None], ...] = (
     (
         PluginMeta(
+            name="token_embed",
+            kind="encoder",
+            version="0.1.0",
+            state_scaling="none",
+            supported_precisions=("fp32", "bf16"),
+            kernel_reqs=(),
+            capabilities=("token_embed", "rope_ready"),
+        ),
+        TokenEmbedEncoder,
+        _estimate_token_embed,
+    ),
+    (
+        PluginMeta(
+            name="rope_attn",
+            kind="mixer",
+            version="0.1.0",
+            state_scaling="O(T)",
+            supported_precisions=("fp32", "bf16"),
+            kernel_reqs=(),
+            capabilities=("causal", "gqa", "rope", "rmsnorm", "kv_cache"),
+        ),
+        RoPEAttention,
+        _estimate_rope_attn,
+    ),
+    (
+        PluginMeta(
+            name="rms_swiglu",
+            kind="channel",
+            version="0.1.0",
+            state_scaling="none",
+            supported_precisions=("fp32", "bf16"),
+            kernel_reqs=(),
+            capabilities=("swiglu", "rmsnorm", "residual"),
+        ),
+        RMSSwiGLUMLP,
+        _estimate_rms_swiglu,
+    ),
+    (
+        PluginMeta(
+            name="rms_lm_head",
+            kind="readout",
+            version="0.1.0",
+            state_scaling="none",
+            supported_precisions=("fp32", "bf16"),
+            kernel_reqs=(),
+            capabilities=("logits", "logits_to_keep", "tied_weight", "rmsnorm"),
+        ),
+        RMSLMHead,
+        _estimate_rms_lm_head,
+    ),
+    (
+        PluginMeta(
             name="byte",
             kind="encoder",
             version="0.1.0",
@@ -598,10 +759,15 @@ __all__ = [
     "HaltUncertaintyReadout",
     "LMHead",
     "MoERoutedMLP",
+    "RMSLMHead",
+    "RMSNorm",
+    "RMSSwiGLUMLP",
+    "RoPEAttention",
     "SequentialSchedule",
     "SlidingWindowAttention",
     "SlotWorkingMemory",
     "SoftmaxAttention",
     "SparseTopKMLP",
+    "TokenEmbedEncoder",
     "register_builtin_plugins",
 ]
