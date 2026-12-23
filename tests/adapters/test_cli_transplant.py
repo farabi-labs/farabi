@@ -28,7 +28,7 @@ measured: false
 """
 
 
-def _write_tiny_package(tmp_path: Path) -> Path:
+def _write_tiny_package(tmp_path: Path, *, parity_passed: bool | None = True) -> Path:
     torch.manual_seed(17)
     cfg = Qwen2Config(
         hidden_size=64,
@@ -64,6 +64,11 @@ def _write_tiny_package(tmp_path: Path) -> Path:
         {k: v.detach().cpu().contiguous() for k, v in mapped.items()},
         str(pkg_dir / "model.safetensors"),
     )
+    if parity_passed is not None:
+        (pkg_dir / "provenance.json").write_text(
+            json.dumps({"donor_id": "in-memory/tiny-qwen2", "parity_passed": parity_passed}),
+            encoding="utf-8",
+        )
     return pkg_dir
 
 
@@ -169,3 +174,148 @@ def test_cli_distill_node_cpu_end_to_end(
         assert tensor.dtype == torch.float32
         assert torch.isfinite(tensor).all()
     assert events_path.is_file()
+
+
+def test_cli_distill_node_rejects_unverified_package(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    profile_path = tmp_path / "tiny-cpu.yaml"
+    profile_path.write_text(_TINY_PROFILE_YAML, encoding="utf-8")
+    data_path = tmp_path / "corpus.txt"
+    data_path.write_bytes(bytes((i * 37 + (i // 16) * 13) % 256 for i in range(512)))
+
+    base_args = [
+        "distill",
+        "node",
+        "--profile",
+        str(profile_path),
+        "--node",
+        "attn_1",
+        "--plugin",
+        "causal_conv",
+        "--kind",
+        "mixer",
+        "--plugin-config",
+        json.dumps({"d_model": 64, "kernel_size": 4, "expansion": 2}),
+        "--data",
+        str(data_path),
+        "--steps",
+        "1",
+        "--seq-len",
+        "16",
+        "--batch-size",
+        "4",
+        "--device",
+        "cpu",
+        "--cache-dtype",
+        "fp32",
+        "--val-fraction",
+        "0.25",
+    ]
+
+    pkg_false = _write_tiny_package(tmp_path / "unverified", parity_passed=False)
+    with pytest.raises(ValueError, match="parity verification"):
+        main([
+            *base_args,
+            "--package", str(pkg_false),
+            "--cache-dir", str(tmp_path / "c1"),
+            "--out", str(tmp_path / "o1.safetensors"),
+        ])
+
+    pkg_missing = _write_tiny_package(tmp_path / "missing_prov", parity_passed=None)
+    with pytest.raises(ValueError, match="provenance.json"):
+        main([
+            *base_args,
+            "--package", str(pkg_missing),
+            "--cache-dir", str(tmp_path / "c2"),
+            "--out", str(tmp_path / "o2.safetensors"),
+        ])
+
+    # Explicit --allow-unverified opts out intentionally.
+    rc = main([
+        *base_args,
+        "--package", str(pkg_false),
+        "--cache-dir", str(tmp_path / "c3"),
+        "--out", str(tmp_path / "o3.safetensors"),
+        "--allow-unverified",
+    ])
+    assert rc == 0
+    assert json.loads(capsys.readouterr().out)["steps"] == 1
+
+
+def test_cli_transplant_rejects_invalid_prompt_count_before_export(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import farabi.adapters
+
+    called = False
+
+    def _boom(*args, **kwargs):
+        nonlocal called
+        called = True
+        raise AssertionError("transplant_hf_model must not be called")
+
+    monkeypatch.setattr(farabi.adapters, "transplant_hf_model", _boom)
+    out_dir = tmp_path / "should_not_exist"
+    rc = main([
+        "transplant",
+        "--model", "in-memory/tiny",
+        "--profile", "profiles/8gb-laptop.yaml",
+        "--precision", "bf16",
+        "--placement", "cuda:0",
+        "--out", str(out_dir),
+        "--verify-parity",
+        "--prompt-count", "9",
+    ])
+    assert rc == 2
+    assert not called
+    assert not out_dir.exists()
+
+
+def test_cli_transplant_verify_parity_rejects_dual_model_over_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import farabi.adapters
+    import farabi.core.graph
+    from farabi.profiles.estimate import MemoryEstimate
+
+    pkg_dir = _write_tiny_package(tmp_path, parity_passed=False)
+
+    monkeypatch.setattr(farabi.adapters, "transplant_hf_model", lambda *a, **kw: pkg_dir)
+    monkeypatch.setattr(
+        farabi.core.graph,
+        "validate_graph_with_estimate",
+        lambda spec, profile, mode="eval": (
+            [],
+            MemoryEstimate(
+                weights_mib=4000.0,
+                state_mib=100.0,
+                transient_mib=0.0,
+                idle_context_mib=550.0,
+                total_estimated_mib=4650.0,
+                fits=True,
+                breakdown={},
+            ),
+        ),
+    )
+    monkeypatch.setattr(
+        farabi.adapters,
+        "load_graph_package",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("must not load models over budget")),
+    )
+
+    rc = main([
+        "transplant",
+        "--model", "in-memory/big-3b",
+        "--profile", "profiles/8gb-laptop.yaml",
+        "--precision", "bf16",
+        "--placement", "cuda:0",
+        "--out", str(pkg_dir),
+        "--verify-parity",
+    ])
+    assert rc == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["valid"] is False
+    assert any("Dual-model parity verification requires" in e for e in payload["errors"])
+    prov = json.loads((pkg_dir / "provenance.json").read_text(encoding="utf-8"))
+    assert prov["parity_passed"] is False

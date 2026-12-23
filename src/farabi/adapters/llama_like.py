@@ -446,6 +446,7 @@ def transplant_hf_model(
         "placement": placement,
         "tie_word_embeddings": tie_word_embeddings,
         "param_count": sum(t.numel() for t in cpu_tensors.values()),
+        "parity_passed": False,
     }
     (out_path / "provenance.json").write_text(
         json.dumps(provenance, indent=2) + "\n",

@@ -291,8 +291,15 @@ def _transplant(args) -> int:
     from farabi.plugins import register_builtin_plugins
     from farabi.profiles import load_profile
 
-    if args.verify_parity and args.prompt_count < 1:
-        print("farabi transplant: --prompt-count must be >= 1", file=sys.stderr)
+    if args.verify_parity and (
+        isinstance(args.prompt_count, bool)
+        or not (1 <= args.prompt_count <= len(_PARITY_PROMPTS))
+    ):
+        print(
+            f"farabi transplant: --prompt-count must be in [1, {len(_PARITY_PROMPTS)}], "
+            f"got {args.prompt_count!r}",
+            file=sys.stderr,
+        )
         return 2
 
     register_builtin_plugins()
@@ -346,33 +353,32 @@ def _transplant(args) -> int:
     from farabi.gpu.meter import VramMeter
     from farabi.gpu.queue import gpu_slot
 
-    tokenizer = AutoTokenizer.from_pretrained(
-        args.model, local_files_only=args.local_files_only
-    )
-    if isinstance(args.prompt_count, bool) or not (1 <= args.prompt_count <= len(_PARITY_PROMPTS)):
-        print(
-            json.dumps(
-                {
-                    "valid": False,
-                    "errors": [
-                        f"--prompt-count must be in [1, {len(_PARITY_PROMPTS)}], got {args.prompt_count!r}"
-                    ],
-                },
-                indent=2,
-            )
-        )
-        return 1
-    token_batches = []
-    for i in range(args.prompt_count):
-        prompt = _PARITY_PROMPTS[i]
-        ids = tokenizer.encode(prompt, add_special_tokens=True)
-        if len(ids) < 2:
-            raise ValueError(f"Parity prompt {i} tokenized to fewer than 2 tokens: {ids!r}")
-        token_batches.append(torch.tensor([ids], dtype=torch.long))
-
     torch_dtype = torch.bfloat16 if args.precision == "bf16" else torch.float32
     target_device = torch.device(args.placement)
     on_cuda = target_device.type == "cuda"
+
+    if on_cuda and est is not None:
+        dual_estimated_mib = 2.0 * est.weights_mib + profile.idle_context_mib
+        if dual_estimated_mib > profile.vram_budget_mib:
+            err = (
+                f"Dual-model parity verification requires ~{dual_estimated_mib:.1f} MiB "
+                f"(2x weights {2.0 * est.weights_mib:.1f} + idle {profile.idle_context_mib:.1f}), "
+                f"exceeding profile {profile.id!r} budget {profile.vram_budget_mib} MiB; "
+                "re-run --verify-parity with --placement cpu or a larger profile"
+            )
+            errors = [*errors, err]
+            payload["valid"] = False
+            payload["errors"] = errors
+            payload["dual_model_estimated_mib"] = dual_estimated_mib
+            print(json.dumps(payload, indent=2))
+            return 1
+
+    tokenizer = AutoTokenizer.from_pretrained(
+        args.model, local_files_only=args.local_files_only
+    )
+    token_batches = []
+    for i in range(args.prompt_count):
+        prompt = _PARITY_PROMPTS[i]
 
     def _run_parity():
         meter = VramMeter()
@@ -409,11 +415,37 @@ def _transplant(args) -> int:
         report, meter = _run_parity()
 
     payload["parity"] = asdict(report)
-    payload["peak_vram_mib"] = meter.peak_mib if on_cuda else 0.0
-    payload["idle_context_mib"] = meter.idle_context_mib if on_cuda else 0.0
-    payload["total_estimated_mib"] = meter.total_estimated_mib if on_cuda else 0.0
+    peak_vram_mib = meter.peak_mib if on_cuda else 0.0
+    idle_context_mib = meter.idle_context_mib if on_cuda else 0.0
+    total_estimated_mib = meter.total_estimated_mib if on_cuda else 0.0
+    effective_total_mib = (
+        peak_vram_mib + (idle_context_mib if idle_context_mib > 0 else profile.idle_context_mib)
+        if on_cuda
+        else 0.0
+    )
+    vram_budget_ok = (not on_cuda) or (effective_total_mib <= profile.vram_budget_mib)
+    if not vram_budget_ok:
+        errors = [
+            *errors,
+            f"Dual-model parity verification peak VRAM {effective_total_mib:.1f} MiB "
+            f"(peak {peak_vram_mib:.1f} + idle {effective_total_mib - peak_vram_mib:.1f}) "
+            f"exceeded profile {profile.id!r} budget {profile.vram_budget_mib} MiB",
+        ]
+        payload["valid"] = False
+        payload["errors"] = errors
+
+    parity_ok = bool(not errors and report.passed and vram_budget_ok)
+    if provenance is not None:
+        provenance["parity_passed"] = parity_ok
+        provenance["parity"] = asdict(report)
+        provenance_path.write_text(json.dumps(provenance, indent=2) + "\n", encoding="utf-8")
+        payload["provenance"] = provenance
+
+    payload["peak_vram_mib"] = peak_vram_mib
+    payload["idle_context_mib"] = idle_context_mib
+    payload["total_estimated_mib"] = total_estimated_mib
     print(json.dumps(payload, indent=2))
-    return 0 if (not errors and report.passed) else 1
+    return 0 if parity_ok else 1
 
 
 def _chunk_token_stream(tokens, seq_len: int, batch_size: int) -> list:
@@ -482,6 +514,11 @@ def _add_distill(sub) -> None:
         default=None,
         help="optional local HF tokenizer id/path (defaults to raw UTF-8 byte IDs)",
     )
+    pn.add_argument(
+        "--allow-unverified",
+        action="store_true",
+        help="allow distilling from a package whose provenance.json lacks parity_passed: true",
+    )
     pn.set_defaults(func=_distill_node)
 
 
@@ -524,6 +561,21 @@ def _distill_node(args) -> int:
         tokens = torch.from_numpy(raw).long()
 
     spec = load_graph_spec(args.package / "graph.yaml")
+    provenance_path = args.package / "provenance.json"
+    if not args.allow_unverified and (spec.origin == "transplant" or provenance_path.is_file()):
+        if not provenance_path.is_file():
+            raise ValueError(
+                f"Package {args.package} has origin='transplant' but is missing provenance.json; "
+                "run 'farabi transplant --verify-parity' first or pass --allow-unverified"
+            )
+        provenance = json.loads(provenance_path.read_text(encoding="utf-8"))
+        if provenance.get("parity_passed") is not True:
+            raise ValueError(
+                f"Package {args.package} has not passed parity verification "
+                f"(parity_passed={provenance.get('parity_passed')!r}); "
+                "run 'farabi transplant --verify-parity' first or pass --allow-unverified"
+            )
+
     vocab_size = spec.encoder.config.get("vocab_size")
     if isinstance(vocab_size, int) and len(tokens) > 0:
         max_tok = int(tokens.max().item())
