@@ -74,10 +74,11 @@ class GraphSpec:
     depth_schedule: dict[str, Any]
     memory: NodeSpec | None
     readouts: dict[str, NodeSpec]
+    source_weights: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON/YAML-safe dictionary representation of this graph."""
-        return {
+        out: dict[str, Any] = {
             "schema_version": self.schema_version,
             "id": self.id,
             "description": self.description,
@@ -92,6 +93,9 @@ class GraphSpec:
                 readout_id: readout.to_dict() for readout_id, readout in self.readouts.items()
             },
         }
+        if self.source_weights is not None:
+            out["source_weights"] = copy.deepcopy(self.source_weights)
+        return out
 
 
 def _parse_node_spec(raw: Any, label: str) -> NodeSpec:
@@ -186,6 +190,17 @@ def load_graph_spec(path: Path) -> GraphSpec:
         for readout_id, readout_cfg in raw_readouts.items()
     }
 
+    raw_source_weights = data.get("source_weights")
+    if raw_source_weights is None:
+        source_weights: dict[str, Any] | None = None
+    elif isinstance(raw_source_weights, Mapping):
+        source_weights = copy.deepcopy(dict(raw_source_weights))
+    else:
+        raise ValueError(
+            f"{file_path}: 'source_weights' must be a mapping or null, "
+            f"got {type(raw_source_weights).__name__}"
+        )
+
     return GraphSpec(
         schema_version=schema_version,
         id=data["id"],
@@ -198,6 +213,7 @@ def load_graph_spec(path: Path) -> GraphSpec:
         depth_schedule=copy.deepcopy(dict(raw_schedule)),
         memory=memory,
         readouts=readouts,
+        source_weights=source_weights,
     )
 
 

@@ -854,3 +854,36 @@ def test_modular_model_collects_and_clears_aux_losses() -> None:
     model(tokens[:, :1], state=state, ctx=ExecContext("decode", seq_len=1))
     assert "mem_aux" in model.last_aux_losses
     assert model.last_aux_losses["mem_aux"].item() == pytest.approx(0.5)
+
+
+def test_graph_spec_roundtrips_source_weights(tmp_path: Path) -> None:
+    sw = {
+        "format": "safetensors",
+        "path": "model.safetensors",
+        "adapter": "llama_like",
+        "donor_id": "Qwen/Qwen2.5-0.5B-Instruct",
+    }
+    spec_none = _make_tiny_spec()
+    assert spec_none.source_weights is None
+    assert "source_weights" not in spec_none.to_dict()
+
+    spec_with = _make_tiny_spec()
+    spec_with.source_weights = sw
+    as_dict = spec_with.to_dict()
+    assert as_dict["source_weights"] == sw
+    as_dict["source_weights"]["donor_id"] = "mutated"
+    assert spec_with.source_weights["donor_id"] == "Qwen/Qwen2.5-0.5B-Instruct"
+
+    out_path = tmp_path / "with_sw.yaml"
+    save_graph_spec(spec_with, out_path)
+    reloaded = load_graph_spec(out_path)
+    assert reloaded.source_weights == sw
+
+    # Reject non-mapping source_weights (e.g., list or string).
+    for bad_sw in (["model.safetensors"], "model.safetensors", 42):
+        raw = spec_none.to_dict()
+        raw["source_weights"] = bad_sw
+        bad_path = tmp_path / "bad_sw.yaml"
+        bad_path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+        with pytest.raises(ValueError, match="source_weights"):
+            load_graph_spec(bad_path)
