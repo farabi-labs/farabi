@@ -21,12 +21,15 @@ class NodeMemoryHint:
     def __post_init__(self) -> None:
         for field_name in ("param_count", "state_bytes_per_token", "fixed_state_bytes"):
             value = getattr(self, field_name)
-            if (
-                isinstance(value, bool)
-                or not isinstance(value, (int, float))
-                or not math.isfinite(value)
-                or value < 0
-            ):
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise ValueError(
+                    f"NodeMemoryHint.{field_name} must be a finite non-negative number, got {value!r}"
+                )
+            try:
+                is_finite = math.isfinite(value)
+            except OverflowError:
+                is_finite = False
+            if not is_finite or value < 0:
                 raise ValueError(
                     f"NodeMemoryHint.{field_name} must be a finite non-negative number, got {value!r}"
                 )

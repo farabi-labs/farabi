@@ -381,12 +381,14 @@ def test_causal_conv_empty_seq_and_bad_state_shape() -> None:
     assert st_dec_init.dtype == x_empty.dtype
     assert torch.count_nonzero(st_dec_init).item() == 0
 
-    # decode with valid state preserves state unchanged.
+    # decode with valid state preserves state unchanged without aliasing storage.
     init_state = torch.randn(2, 64, 3)
     out_dec, st_dec = mixer(x_empty, init_state, ExecContext(mode="decode", seq_len=0, causal=True))
     assert out_dec.shape == (2, 0, 32)
     assert st_dec is not None
     assert torch.equal(st_dec, init_state)
+    assert st_dec.is_contiguous()
+    assert st_dec.data_ptr() != init_state.data_ptr()
 
     # decode with invalid state shape raises ValueError.
     with pytest.raises(ValueError, match="state shape"):

@@ -120,7 +120,7 @@ def test_registry_stores_plugin_estimator_and_keeps_describe_json_safe() -> None
 )
 @pytest.mark.parametrize(
     "bad_value",
-    [float("nan"), float("inf"), float("-inf"), -1, -5000.0, True, False],
+    [float("nan"), float("inf"), float("-inf"), -1, -5000.0, 10**400, True, False],
 )
 def test_node_memory_hint_rejects_invalid_values(field_name: str, bad_value: object) -> None:
     kwargs: dict[str, object] = {"param_count": 0.0}

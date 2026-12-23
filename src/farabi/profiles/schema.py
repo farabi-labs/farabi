@@ -123,8 +123,10 @@ def load_profile(path: Path) -> HardwareProfile:
 
 
 def normalize_placement(placement: str) -> str:
-    """Map device indices like 'cuda:0' to placement kind 'cuda'; leave others intact."""
+    """Map device indices like 'cuda:0' -> 'cuda' and 'cpu:0' -> 'cpu'; leave others intact."""
     cleaned = placement.strip()
+    if cleaned in ("cpu", "cpu:0"):
+        return "cpu"
     if cleaned == "cuda":
         return "cuda"
     if cleaned.startswith("cuda:"):

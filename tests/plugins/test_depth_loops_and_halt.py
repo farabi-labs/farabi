@@ -738,3 +738,50 @@ def test_validate_graph_scales_loop_state_and_includes_depth_schedule_weights() 
         assert errs_rep == []
         assert est_rep is not None
         assert est_rep.state_mib == pytest.approx(2.0 * expected_1x_state_mib)
+
+
+@pytest.mark.parametrize(
+    ("sched_plugin", "sched_cfg", "match"),
+    [
+        ("damped_loop", {"loops": 0, "damping": 0.5, "cache_policy": "per_loop"}, "loops"),
+        ("damped_loop", {"loops": True, "damping": 0.5, "cache_policy": "per_loop"}, "loops"),
+        ("damped_loop", {"loops": 2, "damping": 1.5, "cache_policy": "per_loop"}, "damping"),
+        ("damped_loop", {"loops": 2, "damping": 10**400, "cache_policy": "per_loop"}, "damping"),
+        ("damped_loop", {"loops": 2, "damping": 0.5, "cache_policy": "bogus"}, "cache_policy"),
+        ("adaptive_halt", {"d_model": 32, "max_loops": 0}, "max_loops"),
+        ("adaptive_halt", {"d_model": 32, "max_loops": True}, "max_loops"),
+        ("adaptive_halt", {"d_model": 32, "halt_threshold": 0.0}, "halt_threshold"),
+        ("adaptive_halt", {"d_model": 32, "halt_threshold": 1.5}, "halt_threshold"),
+        ("adaptive_halt", {"d_model": 32, "ponder_weight": -0.01}, "ponder_weight"),
+        ("adaptive_halt", {"d_model": 32, "ponder_weight": 10**400}, "ponder_weight"),
+    ],
+)
+def test_validate_graph_rejects_invalid_loop_schedule_config(
+    sched_plugin: str, sched_cfg: dict[str, object], match: str
+) -> None:
+    from pathlib import Path
+
+    from farabi.core.graph import validate_graph_with_estimate
+    from farabi.profiles import load_profile
+
+    repo_root = Path(__file__).resolve().parents[2]
+    profile_8gb = load_profile(repo_root / "profiles" / "8gb-laptop.yaml")
+    local = PluginRegistry()
+    register_builtin_plugins(local)
+
+    spec = _make_loop_graph(
+        d_model=32,
+        n_heads=4,
+        n_kv_heads=2,
+        steps=["attn_0", "mlp_0"],
+        schedule_plugin=sched_plugin,
+        schedule_config=sched_cfg,
+        precision="bf16",
+        placement="cuda:0",
+    )
+    spec.encoder.config["max_seq_len"] = profile_8gb.target_context
+    errors, estimate = validate_graph_with_estimate(
+        spec, profile_8gb, mode="eval", registry=local
+    )
+    assert estimate is None
+    assert any(match in err for err in errors), f"expected {match!r} in {errors}"

@@ -125,6 +125,8 @@ def _normalize_device_for_compare(device_str: str) -> torch.device:
     device = torch.device(device_str)
     if device.type == "cuda" and device.index is None:
         return torch.device("cuda", 0)
+    if device.type == "cpu" and device.index == 0:
+        return torch.device("cpu")
     return device
 
 
@@ -156,7 +158,7 @@ def _train_inner(
     profile: HardwareProfile,
     emitter: EventEmitter | None,
 ) -> ScratchResult:
-    device = torch.device(cfg.device)
+    device = _normalize_device_for_compare(cfg.device)
     train_data, val_data = _load_bytes(Path(cfg.data_path), cfg.seq_len, cfg.val_fraction)
     torch.manual_seed(cfg.seed)
     gen = torch.Generator().manual_seed(cfg.seed)
@@ -174,7 +176,7 @@ def _train_inner(
         preflight = run_preflight_smoke(
             model,
             sample_tokens,
-            device=cfg.device,
+            device=str(device),
             train_len=len(train_data),
             val_len=len(val_data),
         )
@@ -274,9 +276,6 @@ def train_graph_scratch(
         raise ValueError(
             f"aux_loss_weight must be a finite non-negative number, got {cfg.aux_loss_weight!r}"
         )
-    device = torch.device(cfg.device)
-    if device.type == "cuda" and cfg.max_minutes > MAX_GPU_MINUTES:
-        raise ValueError(f"max_minutes {cfg.max_minutes} exceeds 6 h; needs owner approval")
     if card_path is not None:
         _check_card_preregistered(card_path)
 
@@ -299,6 +298,9 @@ def train_graph_scratch(
         )
 
     try:
+        device = torch.device(cfg.device)
+        if device.type == "cuda" and cfg.max_minutes > MAX_GPU_MINUTES:
+            raise ValueError(f"max_minutes {cfg.max_minutes} exceeds 6 h; needs owner approval")
         errors = validate_graph(spec, profile, mode=cfg.mode)
         if errors:
             raise ValueError("Invalid GraphSpec:\n- " + "\n- ".join(errors))

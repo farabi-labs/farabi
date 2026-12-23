@@ -14,9 +14,13 @@ from farabi.core.graph import ModularModel
 
 
 def _device_matches(actual: torch.device, expected: torch.device) -> bool:
-    if expected.index is None:
-        return actual.type == expected.type
-    return actual == expected
+    norm_actual = torch.device("cpu") if actual.type == "cpu" and actual.index == 0 else actual
+    norm_expected = (
+        torch.device("cpu") if expected.type == "cpu" and expected.index == 0 else expected
+    )
+    if norm_expected.index is None:
+        return norm_actual.type == norm_expected.type
+    return norm_actual == norm_expected
 
 
 def _is_pos_int(value: Any) -> bool:
