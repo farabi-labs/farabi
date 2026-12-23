@@ -336,16 +336,33 @@ def test_adaptive_halt_decode_early_exit_and_per_loop_keys() -> None:
     assert isinstance(sched, AdaptiveHaltSchedule)
     tokens = torch.randint(0, 64, (2, 5))
 
-    # Force immediate halt on loop 0.
+    # Force immediate halt on loop 0: output & mean_loops freeze at loop 0,
+    # while all 4 loop caches stay populated (length 5) for chunk invariance.
     with torch.no_grad():
         sched.halt_gate.weight.zero_()
         sched.halt_gate.bias.fill_(100.0)
-        _, state_early = model(tokens, None, ExecContext(mode="decode", seq_len=5))
+        out_early, state_early = model(tokens, None, ExecContext(mode="decode", seq_len=5))
     assert state_early is not None
     assert sched.last_mean_loops == 1.0
     early_attn_keys = sorted(k for k in state_early.states if "attn_0" in k)
-    assert early_attn_keys == ["loop0:step0:attn_0"]
-    assert state_early.node_state("loop0:step0:attn_0")[0].size(2) == 5
+    assert early_attn_keys == [
+        "loop0:step0:attn_0",
+        "loop1:step0:attn_0",
+        "loop2:step0:attn_0",
+        "loop3:step0:attn_0",
+    ]
+    for key in early_attn_keys:
+        k_cache, v_cache = state_early.node_state(key)
+        assert k_cache.size(2) == 5
+        assert v_cache.size(2) == 5
+
+    # Compare frozen loop-0 output against a 1-loop sequential run.
+    with torch.no_grad():
+        x_enc, _ = model.encoder(tokens, None, ExecContext(mode="eval", seq_len=5))
+        h1, _ = model.nodes["attn_0"](x_enc, None, ExecContext(mode="eval", seq_len=5))
+        h1, _ = model.nodes["mlp_0"](h1, None, ExecContext(mode="eval", seq_len=5))
+        expected_out, _ = model.readouts["lm"](h1, None, ExecContext(mode="eval", seq_len=5))
+    assert torch.allclose(out_early["logits"], expected_out["logits"], atol=1e-5)
 
     # Force never halt -> runs all 4 loops with unique per_loop keys.
     with torch.no_grad():
@@ -365,6 +382,108 @@ def test_adaptive_halt_decode_early_exit_and_per_loop_keys() -> None:
         k_cache, v_cache = state_full.node_state(key)
         assert k_cache.size(2) == 5
         assert v_cache.size(2) == 5
+
+
+def test_adaptive_halt_decode_chunk_invariant_when_early_token_halts() -> None:
+    """Token A halting on loop 0 must not alter token B's loop-1+ output or caches."""
+    register_builtin_plugins()
+    torch.manual_seed(42)
+    spec = _make_loop_graph(
+        steps=["attn_0", "mlp_0"],
+        schedule_plugin="adaptive_halt",
+        schedule_config={
+            "d_model": 32,
+            "max_loops": 3,
+            "halt_threshold": 0.5,
+            "ponder_weight": 0.01,
+        },
+    )
+    model = build_model(spec, mode="eval")
+    sched = model.depth_schedule
+    assert isinstance(sched, AdaptiveHaltSchedule)
+
+    # Construct a sequence where token 0 strictly halts at loop 0 and another runs deeper.
+    tokens = torch.randint(0, 64, (1, 4))
+    with torch.no_grad():
+        sched.halt_gate.weight.normal_(std=2.0)
+        x0, _ = model.encoder(tokens[:, :1], None, ExecContext(mode="decode", seq_len=1))
+        h0, _ = model.nodes["attn_0"](x0, None, ExecContext(mode="decode", seq_len=1))
+        h0, _ = model.nodes["mlp_0"](h0, None, ExecContext(mode="decode", seq_len=1))
+        g0 = float((h0 @ sched.halt_gate.weight.T).item())
+        sched.halt_gate.bias.fill_(5.0 - g0)
+
+        # Full chunk decode: [0, 1, 2, 3].
+        full_out, full_state = model(tokens, None, ExecContext(mode="decode", seq_len=4))
+        full_halt_probs = full_state.halt_probs["depth_schedule"].clone()
+
+        step_loops: list[float] = []
+        inc_logits: list[Tensor] = []
+        inc_probs: list[Tensor] = []
+        inc_state = None
+        for t in range(4):
+            tok_out, inc_state = model(
+                tokens[:, t : t + 1], inc_state, ExecContext(mode="decode", seq_len=1)
+            )
+            inc_logits.append(tok_out["logits"])
+            inc_probs.append(inc_state.halt_probs["depth_schedule"].clone())
+            step_loops.append(sched.last_mean_loops)
+
+    assert step_loops[0] == 1.0  # token 0 strictly halted on loop 0
+    cat_logits = torch.cat(inc_logits, dim=1)
+    cat_probs = torch.cat(inc_probs, dim=1)
+    assert torch.allclose(cat_logits, full_out["logits"], atol=1e-5)
+    assert torch.allclose(cat_probs, full_halt_probs, atol=1e-5)
+
+    for loop_idx in range(3):
+        key = f"loop{loop_idx}:step0:attn_0"
+        assert full_state.node_state(key)[0].size(2) == 4
+        assert inc_state.node_state(key)[0].size(2) == 4
+
+    # Split [0:1] (halted entirely at loop 0) + [1:4] must match full [0:4].
+    with torch.no_grad():
+        out_whole, st_whole = model(tokens, None, ExecContext(mode="decode", seq_len=4))
+        out_p1, st_split = model(tokens[:, :1], None, ExecContext(mode="decode", seq_len=1))
+        assert sched.last_mean_loops == 1.0
+        out_p2, st_split = model(tokens[:, 1:], st_split, ExecContext(mode="decode", seq_len=3))
+
+    assert torch.allclose(
+        torch.cat([out_p1["logits"], out_p2["logits"]], dim=1),
+        out_whole["logits"],
+        atol=1e-5,
+    )
+    for loop_idx in range(3):
+        key = f"loop{loop_idx}:step0:attn_0"
+        assert st_split.node_state(key)[0].size(2) == 4
+        assert st_whole.node_state(key)[0].size(2) == 4
+
+    # Mixed-halt check: force token 0 to halt at loop 0 and token 1 to run >1 loop,
+    # directly reproducing the Greptile P1 scenario ([A, B] vs [A] then [B]).
+    with torch.no_grad():
+        sched.halt_gate.bias.zero_()
+        x01, _ = model.encoder(tokens[:, :2], None, ExecContext(mode="decode", seq_len=2))
+        h01, _ = model.nodes["attn_0"](x01, None, ExecContext(mode="decode", seq_len=2))
+        h01, _ = model.nodes["mlp_0"](h01, None, ExecContext(mode="decode", seq_len=2))
+        # Direction aligned with (h01[0] - h01[1]) guarantees opposite signs on loop 0.
+        diff = h01[:, 0:1, :] - h01[:, 1:2, :]
+        sched.halt_gate.weight.copy_(5.0 * diff.squeeze(1) / diff.norm())
+        mid = 0.5 * float(((h01[:, 0:1, :] + h01[:, 1:2, :]) @ sched.halt_gate.weight.T).item())
+        sched.halt_gate.bias.fill_(-mid)
+
+        out_ab, st_ab = model(tokens[:, :2], None, ExecContext(mode="decode", seq_len=2))
+        loops_ab = sched.last_mean_loops
+        out_a, st_sep = model(tokens[:, :1], None, ExecContext(mode="decode", seq_len=1))
+        loops_a = sched.last_mean_loops
+        out_b, st_sep = model(tokens[:, 1:2], st_sep, ExecContext(mode="decode", seq_len=1))
+        loops_b = sched.last_mean_loops
+
+    assert loops_a == 1.0
+    assert loops_b > 1.0
+    assert loops_ab == pytest.approx(0.5 * (loops_a + loops_b))
+    assert torch.allclose(torch.cat([out_a["logits"], out_b["logits"]], dim=1), out_ab["logits"], atol=1e-5)
+    for loop_idx in range(3):
+        key = f"loop{loop_idx}:step0:attn_0"
+        assert st_ab.node_state(key)[0].size(2) == 2
+        assert st_sep.node_state(key)[0].size(2) == 2
 
 
 def test_adaptive_halt_accumulates_moe_aux_loss_across_loops() -> None:

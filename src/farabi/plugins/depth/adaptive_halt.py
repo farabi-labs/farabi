@@ -26,9 +26,13 @@ class AdaptiveHaltSchedule(nn.Module):
       ``self.last_aux_loss``, and sets ``self.last_mean_loops`` to that mean.
     - **Decode (``state is not None`` or ``ctx.mode == "decode"``):**
       runs with collision-free ``per_loop`` state keys
-      ``f"loop{loop_idx}:step{step_idx}:{node_id}"`` and halts each token once
-      ``halt_prob >= halt_threshold``, exiting the loop early as soon as all
-      tokens have halted. Records ``self.last_mean_loops`` and
+      ``f"loop{loop_idx}:step{step_idx}:{node_id}"`` and freezes each token's
+      output, ``loops_used``, and recorded halt probability once
+      ``halt_prob >= halt_threshold``. All ``max_loops`` iterations still
+      execute on stateful decode so every loop's KV/recurrent cache receives
+      every token position identically across chunk boundaries (chunk-invariant
+      prefill vs. incremental decode with zero cache gaps). Records
+      ``self.last_mean_loops`` and
       ``self.last_aux_loss = ponder_weight * mean_loops`` (fp32).
 
     Any ``node.last_aux_loss`` emitted across loop iterations is summed per
@@ -149,32 +153,31 @@ class AdaptiveHaltSchedule(nn.Module):
                 nodes[node_id].last_aux_loss = total_aux
             return out_acc, None
 
-        # Decode / stateful early-exit path.
+        # Decode / stateful path: freeze each token at its first halt iteration
+        # while continuing through max_loops so deeper-loop KV/recurrent caches
+        # stay complete and identical across chunk boundaries.
         active_state = state if state is not None else CoreState()
         halted = torch.zeros(bsz, seq_len, 1, dtype=torch.bool, device=x.device)
         loops_used = torch.zeros(bsz, seq_len, 1, dtype=torch.float32, device=x.device)
+        halt_p = torch.zeros(bsz, seq_len, 1, dtype=x.dtype, device=x.device)
         out = x.clone()
         h = x
-        last_p: Tensor | None = None
 
         for loop_idx in range(self.max_loops):
             h = self._run_steps_once(nodes, h, active_state, ctx, loop_idx, accumulated_aux)
             p = torch.sigmoid(self.halt_gate(h))
-            last_p = p
 
             active_mask = ~halted
             out = torch.where(active_mask, h, out)
+            halt_p = torch.where(active_mask, p, halt_p)
             loops_used = torch.where(
                 active_mask,
                 torch.full_like(loops_used, float(loop_idx + 1)),
                 loops_used,
             )
             halted = halted | (p >= self.halt_threshold)
-            if bool(halted.all().item()):
-                break
 
-        if last_p is not None:
-            active_state.halt_probs["depth_schedule"] = last_p.detach()
+        active_state.halt_probs["depth_schedule"] = halt_p.detach()
 
         mean_loops_tensor = loops_used.mean()
         self.last_aux_loss = self.ponder_weight * mean_loops_tensor
