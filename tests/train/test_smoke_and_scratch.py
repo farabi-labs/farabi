@@ -249,6 +249,33 @@ def test_check_device_placement_normalizes_cuda_index() -> None:
     _check_device_placement(cpu0_spec, "cpu")
 
 
+@pytest.mark.parametrize(
+    ("placement", "device"),
+    [
+        ("cpu", "cpu:0"),
+        ("cpu:0", "cpu"),
+    ],
+)
+def test_train_graph_scratch_accepts_cpu_zero_alias(
+    tmp_path: Path, placement: str, device: str
+) -> None:
+    data_path = _synthetic_bytes(tmp_path)
+    spec = _make_cpu_spec(precision="fp32", placement=placement)
+    profile = load_profile(PROFILE_8GB)
+    cfg = ScratchConfig(
+        seq_len=16,
+        batch_size=4,
+        max_steps=1,
+        max_minutes=1.0,
+        seed=0,
+        data_path=data_path,
+        device=device,
+    )
+    res = train_graph_scratch(spec, cfg, profile=profile)
+    assert res.steps == 1
+    assert math.isfinite(res.val_loss)
+
+
 def test_train_graph_scratch_invalid_device_records_failure(tmp_path: Path) -> None:
     data_path = _synthetic_bytes(tmp_path)
     events_path = tmp_path / "events.jsonl"
