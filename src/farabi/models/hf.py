@@ -54,6 +54,7 @@ class HFGenerator:
         decoding: Decoding = "greedy",
         thinking: bool = False,
         parser_mode: str = "strict-v1",
+        local_files_only: bool = False,
     ) -> None:
         kwargs = _load_kwargs(precision)
         if decoding not in ("greedy", "sample"):
@@ -68,8 +69,8 @@ class HFGenerator:
         )
         try:
             with gpu_slot(f"load:{self.name}"):
-                self.tokenizer = AutoTokenizer.from_pretrained(model_id)
-                self.model = AutoModelForCausalLM.from_pretrained(model_id, device_map="cuda", **kwargs)
+                self.tokenizer = AutoTokenizer.from_pretrained(model_id, local_files_only=local_files_only)
+                self.model = AutoModelForCausalLM.from_pretrained(model_id, device_map="cuda", local_files_only=local_files_only, **kwargs)
         except torch.OutOfMemoryError as e:
             raise ModelLoadError(f"{self.name}: CUDA out of memory: {e}") from e
         except OSError as e:

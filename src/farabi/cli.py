@@ -12,6 +12,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="farabi", description="Farabi micro-lab")
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = parser.add_subparsers(dest="command")
+    _add_export(sub)
+    _add_agent(sub)
     _add_eval(sub)
     _add_graph(sub)
     _add_plugins(sub)
@@ -25,10 +27,117 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _add_export(sub) -> None:
+    p = sub.add_parser("export", help="retarget a graph package to a hardware profile")
+    p.add_argument("--package", type=Path, required=True)
+    p.add_argument("--profile", type=Path, required=True)
+    p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--precision", choices=("bf16", "fp32"))
+    p.add_argument("--placement")
+    p.add_argument("--copy-tokenizer-from")
+    p.add_argument("--local-files-only", action="store_true")
+    p.set_defaults(func=_export)
+
+
+def _export(args) -> int:
+    from tempfile import TemporaryDirectory
+
+    from farabi.adapters import export_graph_package
+    from farabi.profiles import load_profile
+
+    profile = load_profile(args.profile)
+    with TemporaryDirectory() as tmp:
+        assets = []
+        if args.copy_tokenizer_from:
+            from transformers import AutoTokenizer
+
+            tokenizer = AutoTokenizer.from_pretrained(
+                args.copy_tokenizer_from, local_files_only=args.local_files_only
+            )
+            tokenizer.save_pretrained(tmp)
+            assets = list(Path(tmp).iterdir())
+        out = export_graph_package(args.package, out_dir=args.out, target_profile=profile,
+                                   precision=args.precision, placement=args.placement,
+                                   extra_files=assets)
+    print(json.dumps({"package": str(out), "target_profile": profile.id}))
+    return 0
+
+
+def _add_agent(sub) -> None:
+    p = sub.add_parser("agent", help="run a local tool-use agent")
+    run = p.add_subparsers(required=True).add_parser("run")
+    source = run.add_mutually_exclusive_group(required=True)
+    source.add_argument("--model", help="Hugging Face model id")
+    source.add_argument("--package", type=Path, help="graph package containing tokenizer.json")
+    run.add_argument("--precision", choices=("bf16", "8bit", "4bit"))
+    run.add_argument("--prompt", required=True)
+    run.add_argument("--sandbox", choices=("stdlib", "ml"), default="stdlib")
+    run.add_argument("--max-steps", type=int, default=12)
+    run.add_argument("--events", type=Path)
+    run.add_argument("--local-files-only", action="store_true")
+    run.set_defaults(func=_agent_run)
+
+
+def _agent_run(args) -> int:
+    from dataclasses import asdict
+    from tempfile import TemporaryDirectory
+
+    from farabi.agent.loop import AgentConfig, run_agent
+    from farabi.eval.ml_workflow.sandbox import MLSandbox
+    from farabi.eval.sandbox.tools import Sandbox
+    from farabi.gpu.meter import VramMeter
+    from farabi.gpu.queue import gpu_slot
+    from farabi.profiles import load_profile
+
+    if bool(args.model) != bool(args.precision):
+        raise ValueError("--precision is required with --model and defined by the graph with --package")
+    if args.max_steps < 1:
+        raise ValueError("--max-steps must be positive")
+    profile = load_profile(Path(__file__).parent / "profiles/builtins/8gb-laptop.yaml")
+    with TemporaryDirectory() as tmp, gpu_slot("agent run"):
+        sandbox = (MLSandbox if args.sandbox == "ml" else Sandbox)(Path(tmp))
+        with VramMeter() as meter:
+            if args.package:
+                from tokenizers import Tokenizer
+
+                from farabi.adapters import load_graph_package
+                from farabi.agent.graph_gen import GraphGenerator
+
+                tokenizer = Tokenizer.from_file(str(args.package / "tokenizer.json"))
+                graph = load_graph_package(args.package, profile=profile, mode="decode")
+                config_file = args.package / "tokenizer_config.json"
+                config = json.loads(config_file.read_text()) if config_file.exists() else {}
+                eos = config.get("eos_token")
+                if isinstance(eos, dict):
+                    eos = eos.get("content")
+                gen = GraphGenerator(
+                    graph, encode=lambda text: tokenizer.encode(text).ids, decode=tokenizer.decode,
+                    name=graph.spec.id, eos_token_id=tokenizer.token_to_id(eos) if eos else None,
+                    max_seq_len=profile.target_context,
+                )
+            else:
+                from farabi.models.hf import HFGenerator
+
+                gen = HFGenerator(args.model, args.precision, local_files_only=args.local_files_only)
+            result = run_agent(gen, sandbox, args.prompt, cfg=AgentConfig(max_steps=args.max_steps),
+                               events_path=args.events)
+        idle = meter.idle_context_mib
+        if meter.idle_context_source == "unavailable":
+            idle = profile.idle_context_mib
+        total = meter.peak_mib + idle
+        print(json.dumps({**asdict(result), "peak_vram_mib": meter.peak_mib,
+                          "idle_context_mib": idle, "total_estimated_mib": total}))
+        if total > profile.vram_budget_mib:
+            print(f"Agent exceeded VRAM budget of {profile.vram_budget_mib} MiB", file=sys.stderr)
+            return 1
+    return int(result.final_answer is None)
+
+
 def _add_eval(sub) -> None:
     p = sub.add_parser("eval", help="score one model on the evaluation suites")
     p.add_argument("--model", required=True, help="Hugging Face model id")
     p.add_argument("--precision", required=True, choices=["bf16", "8bit", "4bit"])
+    p.add_argument("--local-files-only", action="store_true")
     p.add_argument("--decoding", default="greedy", choices=["greedy", "sample"],
                    help="greedy repeats exactly (default); sample uses the model's own settings, seeded")
     p.add_argument("--thinking", action="store_true", help="let the model think before it answers (off by default)")
@@ -56,7 +165,8 @@ def _eval(args) -> int:
     try:
         report = run_eval(
             lambda: HFGenerator(
-                args.model, args.precision, args.decoding, args.thinking, parser_mode=args.parser_mode
+                args.model, args.precision, args.decoding, args.thinking, parser_mode=args.parser_mode,
+                local_files_only=args.local_files_only
             ),
             suites,
             args.split,

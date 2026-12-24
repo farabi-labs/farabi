@@ -7,7 +7,7 @@ from pathlib import Path
 from safetensors.torch import load_file
 import torch
 
-from farabi.core.graph import ModularModel, build_model, load_graph_spec
+from farabi.core.graph import GraphSpec, ModularModel, build_model, load_graph_spec
 from farabi.core.registry import REGISTRY, PluginRegistry
 from farabi.plugins import register_builtin_plugins
 from farabi.profiles import HardwareProfile
@@ -35,6 +35,22 @@ def load_graph_package(
     model = build_model(spec, mode=mode, registry=registry, profile=profile)
 
     loaded = load_file(str(weights_path), device="cpu")
+    validate_package_weights(pkg_path, spec, model, loaded)
+
+    # Load directly from CPU tensors into pre-allocated model parameters/buffers
+    # to avoid staging a full second copy of all weights on CUDA.
+    with torch.no_grad():
+        model.load_state_dict(loaded, strict=False)
+    if mode == "train":
+        model.train()
+    else:
+        model.eval()
+    return model
+
+
+def validate_package_weights(pkg_path: Path, spec: GraphSpec, model: ModularModel,
+                             loaded: dict[str, torch.Tensor]) -> None:
+    """Verify tensor names, shapes and optional tied duplicates before loading or export."""
     model_sd = model.state_dict()
     expected_keys = set(model_sd.keys())
 
@@ -73,13 +89,3 @@ def load_graph_package(
                 raise ValueError(
                     f"Tied weight mismatch in {pkg_path}: {tied_key!r} differs from {src_key!r}"
                 )
-
-    # Load directly from CPU tensors into pre-allocated model parameters/buffers
-    # to avoid staging a full second copy of all weights on CUDA.
-    with torch.no_grad():
-        model.load_state_dict(loaded, strict=False)
-    if mode == "train":
-        model.train()
-    else:
-        model.eval()
-    return model
