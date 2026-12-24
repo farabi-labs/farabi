@@ -1,5 +1,8 @@
 # Smoke model
 
+> Historical run. The meter reported allocated tensor memory. Generation inherited
+> the model’s sampling settings. See the [source audit](experiments/2026-12-24-november-source-audit.md).
+
 `SMOKE_MODEL = "Qwen/Qwen2.5-0.5B-Instruct"` (exported from `src/farabi/models/hf.py`).
 
 | | |

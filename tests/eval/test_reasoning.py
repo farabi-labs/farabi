@@ -56,7 +56,7 @@ def test_run_reasoning_scores_each_item_in_order():
 
 
 def test_marker_answer_beats_trailing_percent():
-    assert EXTRACTOR_VERSION == "v2-marker-then-last"
+    assert EXTRACTOR_VERSION == "v3-signed-scientific"
     assert score_answer("Final answer: 42\n(Wait, I am 100% confident)", "42") == 1.0
     assert score_answer("#### 1,234\nconfidence 99%", "1234") == 1.0
     assert score_answer("Final answer - (C)\nI hope this helps! Option B was wrong.", "C") == 1.0

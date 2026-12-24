@@ -58,6 +58,10 @@ class MicroResult:
 
 def train_micro(cfg: MicroConfig, card_path: Path | None) -> MicroResult:
     """Train one micro model; when card_path is given, record the result (or the failure) on it."""
+    if cfg.device not in ("cuda", "cpu"):
+        raise ValueError("device must be cuda or cpu")
+    if not math.isfinite(cfg.max_minutes) or cfg.max_minutes <= 0:
+        raise ValueError("max_minutes must be positive and finite")
     if cfg.device == "cuda" and cfg.max_minutes > MAX_GPU_MINUTES:
         raise ValueError(f"max_minutes {cfg.max_minutes} exceeds 6 h; needs owner approval")
     if card_path is not None:

@@ -7,7 +7,7 @@ import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
 
 from farabi.eval.formats import PARSER_MODES, detect_format, get_parser
-from farabi.eval.types import DEFAULT_TAGS, GenResult, ModelLoadError
+from farabi.eval.types import DEFAULT_TAGS, GenResult, ModelLoadError, parse_tool_calls
 from farabi.gpu.queue import gpu_slot
 
 __all__ = ["SMOKE_MODEL", "HFGenerator", "ModelLoadError"]
@@ -97,8 +97,8 @@ class HFGenerator:
             start = time.perf_counter()
             with torch.inference_mode():
                 # Greedy must also clear the sampling knobs, or transformers warns that they are unused.
-                mode = {} if self.decoding == "sample" else {
-                    "do_sample": False, "temperature": None, "top_p": None, "top_k": None,
+                mode = {"do_sample": True} if self.decoding == "sample" else {
+                    "do_sample": False, "num_beams": 1, "temperature": None, "top_p": None, "top_k": None,
                 }
                 out = self.model.generate(
                     **inputs, max_new_tokens=max_new_tokens, pad_token_id=self.tokenizer.pad_token_id, **mode
@@ -108,7 +108,10 @@ class HFGenerator:
         new_ids = out[0, inputs["input_ids"].shape[1] :].tolist()
         # Keep special tokens: some families' tool-call tags are special tokens.
         text = _answer(self.tokenizer.decode(_strip_eos(new_ids, self.model.generation_config.eos_token_id)))
-        calls, malformed = self._parser(text, tools)
+        if self.format == "json-tags":
+            calls, malformed = parse_tool_calls(text, *self.tags)
+        else:
+            calls, malformed = self._parser(text, tools)
         return GenResult(text, calls, malformed, len(new_ids), seconds)
 
 
@@ -122,6 +125,8 @@ def _strip_eos(ids: list[int], eos: int | list[int] | None) -> list[int]:
 
 def _answer(text: str) -> str:
     """The reply without its thinking block. Thinking that never closed left no reply at all."""
+    if text.rfind("<think>") > text.rfind("</think>"):
+        return ""
     if "</think>" in text:
         return text.rsplit("</think>", 1)[1].strip()
-    return "" if "<think>" in text else text
+    return text

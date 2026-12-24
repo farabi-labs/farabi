@@ -19,7 +19,7 @@ def _row(card: ExperimentCard) -> str:
     if r is None:
         return f"| {card.id} | {card.axis} | {card.rung} | pending | {card.metric} | - | - | - | - |"
     status = r.status
-    if status == "win" and r.verified_by is None:
+    if status == "win" and not (r.verified_by or "").strip():
         status = "win (unverified)"
     scores = ", ".join(f"{k}={v:g}" for k, v in sorted(r.scores.items())) or "-"
     return (

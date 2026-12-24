@@ -85,3 +85,21 @@ def test_unknown_key_in_card_file_is_an_error(tmp_path):
 def test_validate_rejects_bad_literals():
     errors = validate(make_card(track="cloud", axis="E", rung="full-train"))
     assert len(errors) == 3
+
+
+def test_nan_budget_is_invalid():
+    assert validate(make_card(gpu_budget_hours=float("nan")))
+
+
+def test_invalid_measurement_is_never_persisted(tmp_path):
+    path = tmp_path / "card.yaml"
+    save_card(make_card(), path)
+    with pytest.raises(ValueError):
+        record_result(path, Result("measured", {"score": float("nan")}, None, None, 0, "", None))
+    assert load_card(path).result is None
+
+
+def test_blank_verifier_is_unverified():
+    from farabi.cards.leaderboard import _row
+    result = Result("win", {"score": 1}, None, None, 0, "", " ")
+    assert "unverified" in _row(make_card(result=result))

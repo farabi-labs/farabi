@@ -4,6 +4,8 @@ from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 from typing import Literal, get_args
 
+import math
+
 import yaml
 
 Track = Literal["farabi-0", "explore"]
@@ -86,7 +88,7 @@ def validate(card: ExperimentCard) -> list[str]:
         value = getattr(card, name)
         if value not in get_args(allowed):
             errors.append(f"{name} {value!r} is not one of {get_args(allowed)}")
-    if card.gpu_budget_hours <= 0:
+    if not math.isfinite(card.gpu_budget_hours) or card.gpu_budget_hours <= 0:
         errors.append(f"gpu_budget_hours {card.gpu_budget_hours} must be positive")
     if card.gpu_budget_hours > MAX_GPU_HOURS:
         errors.append(
@@ -97,10 +99,16 @@ def validate(card: ExperimentCard) -> list[str]:
     return errors
 
 
-def record_result(path: Path, result: Result) -> None:
-    card = load_card(path)
+def require_registration(card: ExperimentCard) -> None:
     empty = [n for n in ("hypothesis", "metric", "win_margin") if not (getattr(card, n) or "").strip()]
     if empty:
         raise CardNotPreRegistered(f"{card.id}: empty {', '.join(empty)}; fill them before running")
+
+
+def record_result(path: Path, result: Result) -> None:
+    card = load_card(path)
+    require_registration(card)
+    if not all(math.isfinite(v) for v in result.scores.values()):
+        raise ValueError("non-finite score")
     card.result = result
     save_card(card, path)
