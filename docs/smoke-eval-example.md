@@ -1,5 +1,8 @@
 # Worked example: `farabi eval` on the smoke model
 
+> Historical run. The meter reported allocated tensor memory. Generation inherited
+> the model’s sampling settings. See the [source audit](experiments/2026-12-24-november-source-audit.md).
+
 Run on this machine (RTX 5070 Laptop GPU, 8151 MiB) on 2026-11-15, from the repository root,
 against the tiny fixtures in `tests/eval/fixtures/tiny/` (2 tool-calling items, 2 sandbox
 tasks with 1 seed each, 2 reasoning items, all `dev`). It took about 23 s of wall-clock time.

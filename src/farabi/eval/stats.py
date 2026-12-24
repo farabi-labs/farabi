@@ -24,7 +24,12 @@ def paired_bootstrap(
         raise ValueError(f"paired arms differ in length: {len(a)} vs {len(b)}")
     if len(a) == 0:
         raise ValueError("paired_bootstrap needs at least one item")
-    d = np.asarray(b, dtype=float) - np.asarray(a, dtype=float)
+    left, right = np.asarray(a, dtype=float), np.asarray(b, dtype=float)
+    if left.ndim != 1 or right.ndim != 1:
+        raise ValueError("expected one scalar per item")
+    d = right - left
+    if not np.isfinite(d).all() or n_boot < 1:
+        raise ValueError("need finite differences and positive n_boot")
     rng = np.random.default_rng(seed)
     means = np.empty(n_boot)
     for start in range(0, n_boot, _CHUNK):
@@ -36,6 +41,8 @@ def paired_bootstrap(
 
 
 def verdict(r: BootResult) -> Literal["win", "tie", "loss"]:
+    if not np.isfinite([r.mean_diff, r.lo, r.hi]).all() or r.lo > r.hi:
+        raise ValueError("invalid bootstrap interval")
     if r.lo > 0:
         return "win"
     if r.hi < 0:
@@ -43,7 +50,16 @@ def verdict(r: BootResult) -> Literal["win", "tie", "loss"]:
     return "tie"
 
 
-def reasoning_guard(donor_pct: float, model_pct: float) -> bool:
+def reasoning_guard(donor: float, model: float) -> bool:
+    """Compare fractional EvalReport means with a two-percentage-point margin."""
+    if not (0 <= donor <= 1 and 0 <= model <= 1):
+        raise ValueError("expected fractions in [0, 1], use reasoning_guard_pct for percentages")
+    return reasoning_guard_pct(100 * donor, 100 * model)
+
+
+def reasoning_guard_pct(donor_pct: float, model_pct: float) -> bool:
     """True when the model is not materially worse than the donor (drop of at most 2 points)."""
+    if not (0 <= donor_pct <= 100 and 0 <= model_pct <= 100):
+        raise ValueError("expected percentages in [0, 100]")
     # The tolerance absorbs float error: 32.2 - 30.2 is 2.0000000000000036.
     return donor_pct - model_pct <= 2.0 + 1e-9

@@ -35,7 +35,7 @@ def run_task(gen: Generator, task: Task, seed: int, max_steps: int = 12) -> Task
     """
     start = time.perf_counter()
     with tempfile.TemporaryDirectory(prefix="farabi-sandbox-") as tmp:
-        sb = Sandbox(Path(tmp))
+        sb = Sandbox(Path(tmp), evaluating=True)
         task.setup(sb)
         messages = [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": task.prompt}]
         malformed, answer, steps = 0, None, 0
@@ -64,5 +64,5 @@ def run_task(gen: Generator, task: Task, seed: int, max_steps: int = 12) -> Task
                     "is_error": bad is not None or reply.startswith("ERROR:"),
                 })
             turn_events.append({"tool_results": tool_results})
-        success = answer is not None and task.check(sb, answer)
+        success = bool(answer and answer.strip()) and task.check(sb, answer)
     return TaskRun(success, steps, malformed, time.perf_counter() - start, turn_events)

@@ -9,6 +9,7 @@ data_dir holds one file per suite:
 """
 
 import json
+import math
 import tempfile
 import time
 from dataclasses import dataclass, field
@@ -17,7 +18,7 @@ from pathlib import Path
 from statistics import fmean
 from typing import Callable, Literal
 
-from farabi.cards.schema import Result, load_card, record_result
+from farabi.cards.schema import Result, load_card, record_result, require_registration
 from farabi.eval.formats import PARSER_MODES
 from farabi.eval.ml_workflow import (
     MLSandbox,
@@ -29,6 +30,7 @@ from farabi.eval.ml_workflow import (
 from farabi.eval.provenance import build_provenance
 from farabi.eval.reasoning import EXTRACTOR_VERSION, load_reasoning, run_reasoning
 from farabi.eval.sandbox.loop import run_task
+from farabi.eval.sandbox.tools import Sandbox
 from farabi.eval.sandbox.tasks import HELDOUT_FROM_SEED, generate_tasks
 from farabi.eval.toolcall import (
     NORM_MODES,
@@ -80,6 +82,8 @@ class _RecordingGen:
 
     def generate(self, messages, tools, max_new_tokens, seed) -> GenResult:
         r = self.gen.generate(messages, tools, max_new_tokens, seed)
+        if not math.isfinite(r.seconds) or r.seconds < 0:
+            raise ValueError(f"invalid generation seconds: {r.seconds}")
         self.n_tokens += r.n_tokens
         self.seconds += r.seconds
         self.records.append({
@@ -97,14 +101,18 @@ def _load_suite(suite: str, split: str, data_dir: Path):
         items = load_items(data_dir / "toolcall.jsonl", split)
     elif suite == "reasoning":
         items = load_reasoning(data_dir / "reasoning.jsonl", split)
-    elif suite == "sandbox":
-        cfg = json.loads((data_dir / "sandbox.json").read_text())
-        tasks = generate_tasks(HELDOUT_FROM_SEED if split == "heldout" else 0, cfg["n_tasks"])
-        items = [(task, seed) for task in tasks for seed in cfg["seeds"]]
     else:
-        cfg = json.loads((data_dir / "ml_workflow.json").read_text())
-        tasks = generate_ml_tasks(ML_HELDOUT_FROM_SEED if split == "heldout" else 0, cfg["n_tasks"])
-        items = [(task, seed) for task in tasks for seed in cfg["seeds"]]
+        cfg = json.loads((data_dir / f"{suite}.json").read_text())
+        seeds = cfg["seeds"]
+        if (not isinstance(seeds, list) or any(type(seed) is not int for seed in seeds)
+                or len(set(seeds)) != len(seeds)):
+            raise ValueError("seeds must be a list of distinct integers")
+        generate, heldout = (
+            (generate_tasks, HELDOUT_FROM_SEED) if suite == "sandbox"
+            else (generate_ml_tasks, ML_HELDOUT_FROM_SEED)
+        )
+        tasks = generate(heldout if split == "heldout" else 0, cfg["n_tasks"])
+        items = [(task, seed) for task in tasks for seed in seeds]
     if not items:
         raise ValueError(f"suite {suite!r} has no {split} items in {data_dir}")
     return items
@@ -222,6 +230,8 @@ def run_eval(
     unknown = [s for s in suites if s not in SUITES]
     if unknown or not suites:
         raise ValueError(f"unknown suites {unknown}; choose from {SUITES}")
+    if len(set(suites)) != len(suites):
+        raise ValueError("duplicate evaluation suites")
     if split not in SPLITS:
         raise ValueError(f"unknown split {split!r}; expected one of {SPLITS}")
     if parser_mode is not None and parser_mode not in PARSER_MODES:
@@ -230,9 +240,14 @@ def run_eval(
         raise ValueError(f"unknown norm_mode {norm_mode!r}; expected one of {NORM_MODES}")
     if split == "heldout" and not final:
         raise HeldOutRefused("the held-out split is only for final runs; pass final=True (--final)")
-    # Data files are stored in a fixed shuffled order, so the first `limit` items are a fair sample.
+    if limit is not None and limit <= 0:
+        raise ValueError("limit must be positive")
     data = {s: _load_suite(s, split, Path(data_dir))[:limit] for s in suites}
-    card_id = load_card(card_path).id if card_path is not None else None
+    card_id = None
+    if card_path is not None:
+        card = load_card(card_path)
+        require_registration(card)
+        card_id = card.id
     run_kind = "screen" if limit is not None else "full"
     sandbox_profiles: dict[str, str] = {}
     if "sandbox" in suites:
@@ -257,6 +272,16 @@ def run_eval(
         wall_start = time.time()
         mono_start = time.monotonic()
         try:
+            if "sandbox" in suites:
+                with tempfile.TemporaryDirectory() as root:
+                    try:
+                        probe = Sandbox(Path(root)).run_python("print('stdlib-ready')")
+                    except (OSError, RuntimeError) as exc:
+                        probe = str(exc)
+                if probe.strip() != "stdlib-ready":
+                    sandbox_profiles.clear()
+                    sandbox_profile = None
+                    raise ModelLoadError(f"stdlib bwrap startup failed: {probe[:1000]}")
             if "ml_workflow" in suites:
                 with tempfile.TemporaryDirectory() as root:
                     probe = MLSandbox(Path(root)).run_python(

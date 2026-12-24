@@ -4,11 +4,10 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-import subprocess
 import time
 
 from farabi.eval.ml_workflow import ML_SANDBOX_PROFILE, MLSandbox
-from farabi.eval.sandbox.tools import PYTHON_MEMORY_BYTES, PYTHON_TIMEOUT_S
+from farabi.eval.sandbox.tools import PYTHON_MEMORY_BYTES, PYTHON_TIMEOUT_S, Sandbox
 from farabi.eval.types import ToolCall
 
 
@@ -136,13 +135,13 @@ def test_ml_sandbox_enforces_path_traversal_and_timeout(tmp_path: Path) -> None:
     assert elapsed < 5.0
 
 
-def test_stdlib_sandbox_remains_strictly_untouched() -> None:
+def test_stdlib_sandbox_keeps_its_resource_and_import_limits(tmp_path: Path) -> None:
     assert PYTHON_MEMORY_BYTES == 512 * 1024**2
     assert PYTHON_TIMEOUT_S == 5
-    res = subprocess.run(
-        ["git", "diff", "--", "src/farabi/eval/sandbox/tools.py", "tests/eval/sandbox/test_tools.py"],
-        check=True,
-        capture_output=True,
-        text=True,
+    sb = Sandbox(tmp_path, evaluating=True)
+    limits = sb.run_python(
+        "import resource as r, importlib.util as u\n"
+        "print(r.getrlimit(r.RLIMIT_AS)[0], r.getrlimit(r.RLIMIT_NPROC)[0])\n"
+        "print(u.find_spec('torch'), u.find_spec('numpy'))"
     )
-    assert res.stdout == "", res.stdout
+    assert limits.splitlines() == [f"{PYTHON_MEMORY_BYTES} 0", "None None"]

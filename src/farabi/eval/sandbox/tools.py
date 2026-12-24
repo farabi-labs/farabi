@@ -116,8 +116,13 @@ _source = sys.stdin.read()
 sys.stdin = open(os.devnull)
 _install()
 del _install
+print("farabi-ready", flush=True)
 exec(compile(_source, "<sandbox>", "exec"), {"__name__": "__main__", "__builtins__": __builtins__})
 """
+
+
+class SandboxUnavailable(RuntimeError):
+    """The isolated interpreter could not start during evaluation."""
 
 
 class _Refused(Exception):
@@ -125,7 +130,9 @@ class _Refused(Exception):
 
 
 class Sandbox:
-    def __init__(self, root: Path) -> None:
+    def __init__(self, root: Path, *, evaluating: bool = False) -> None:
+        self.evaluating = evaluating
+        self.search_hits: set[str] = set()
         root.mkdir(parents=True, exist_ok=True)
         self.root = root.resolve()
         self.docs: dict[str, str] = {}  # title -> text, searched by search_docs; set by a task's setup
@@ -169,9 +176,13 @@ class Sandbox:
         if out is None:
             try:
                 out = getattr(self, call.name)(**call.arguments)
+            except SandboxUnavailable:
+                raise
             except _Refused as e:
                 out = f"ERROR: {e}"
             except Exception as e:  # bad model input must never crash the run
+                if self.evaluating and call.name == "run_python":
+                    raise SandboxUnavailable(f"bwrap execution failed: {e}") from e
                 out = f"ERROR: {type(e).__name__}: {e}"
         return out[:OUTPUT_LIMIT]
 
@@ -224,6 +235,7 @@ class Sandbox:
             raise _Refused("empty query")
         scored = [(len(words & set(_words(t + " " + x))), t) for t, x in self.docs.items()]
         hits = sorted((-s, t) for s, t in scored if s > 0)[:3]
+        self.search_hits.update(t for _, t in hits)
         if not hits:
             return "no matching documents"
         return "\n\n".join(f"[{t}]\n{self.docs[t]}" for _, t in hits)
@@ -231,6 +243,8 @@ class Sandbox:
     def run_python(self, code: str) -> str:
         bwrap = shutil.which("bwrap")
         if bwrap is None:
+            if self.evaluating:
+                raise SandboxUnavailable("bwrap unavailable")
             return "ERROR: run_python needs bubblewrap (bwrap) installed to confine the program"
         python = os.path.realpath(sys.executable)  # the real install, not a venv link to it
         jail = [bwrap, "--unshare-all", "--die-with-parent", "--dev", "/dev"]
@@ -259,9 +273,16 @@ class Sandbox:
             except subprocess.TimeoutExpired:
                 os.killpg(proc.pid, signal.SIGKILL)
                 proc.wait()
+                out.seek(0)
+                if self.evaluating and out.readline(64) != b"farabi-ready\n":
+                    raise SandboxUnavailable("bwrap interpreter startup timed out")
                 return f"ERROR: timeout after {PYTHON_TIMEOUT_S} s"
             out.seek(0)
             text = out.read(OUTPUT_LIMIT * 4).decode("utf-8", errors="replace")
+        ready = "farabi-ready\n"
+        if self.evaluating and not text.startswith(ready):
+            raise SandboxUnavailable(f"bwrap interpreter startup failed: {text[:1000]}")
+        text = text.removeprefix(ready)
         if proc.returncode < 0:
             return f"ERROR: killed by {signal.Signals(-proc.returncode).name}\n{text}"
         if proc.returncode > 0:

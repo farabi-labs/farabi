@@ -171,7 +171,7 @@ def _add_eval(sub) -> None:
                    help="tool-call parser mode stamped into provenance (default: strict-v1)")
     p.add_argument("--norm-mode", default="bfcl-loose", choices=["bfcl-loose", "strict"],
                    help="tool-call argument normalization mode (default: bfcl-loose)")
-    p.add_argument("--limit", type=int, help="score only the first N items of each suite (a fixed random sample)")
+    p.add_argument("--limit", type=int, help="score the first N entries per suite in dataset or task/seed order")
     p.add_argument("--suites", default="toolcall,sandbox,reasoning", help="comma-separated suites")
     p.add_argument("--split", default="dev", choices=["dev", "heldout"])
     p.add_argument("--final", action="store_true", help="required for the held-out split; the run is logged")

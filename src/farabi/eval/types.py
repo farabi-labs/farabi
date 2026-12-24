@@ -1,6 +1,7 @@
 """The one interface every model is reached through, and the tool-call parser all models share."""
 
 import json
+import math
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -43,7 +44,7 @@ def parse_tool_calls(
     dict "arguments". An open tag with no close tag is malformed. Never raises.
     """
     calls: list[ToolCall] = []
-    malformed = False
+    malformed = raw.rstrip().endswith(open_tag.rstrip(">"))
     for chunk in raw.split(open_tag)[1:]:
         body, closed, _ = chunk.partition(close_tag)
         call = _to_call(body) if closed else None
@@ -54,9 +55,28 @@ def parse_tool_calls(
     return calls, malformed
 
 
+def _finite_float(text):
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError("non-finite argument")
+    return value
+
+
+def _unique_object(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate JSON key")
+    return obj
+
+
+def _reject_constant(token):
+    raise ValueError(f"invalid JSON constant {token}")
+
+
 def _to_call(body: str) -> ToolCall | None:
     try:
-        obj = json.loads(body)
+        obj = json.loads(body, object_pairs_hook=_unique_object, parse_constant=_reject_constant,
+                         parse_float=_finite_float)
     except (ValueError, RecursionError):  # JSONDecodeError, too-long integers, too-deep nesting
         return None
     if not isinstance(obj, dict):

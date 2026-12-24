@@ -1,6 +1,6 @@
 import pytest
 
-from farabi.eval.stats import BootResult, paired_bootstrap, reasoning_guard, verdict
+from farabi.eval.stats import BootResult, paired_bootstrap, reasoning_guard_pct, verdict
 
 
 def test_identical_scores_are_a_tie():
@@ -45,15 +45,15 @@ def test_empty_input_raises_value_error():
 
 
 def test_reasoning_guard_boundary():
-    assert reasoning_guard(60.0, 58.0) is True
-    assert reasoning_guard(60.0, 57.9) is False
+    assert reasoning_guard_pct(60.0, 58.0) is True
+    assert reasoning_guard_pct(60.0, 57.9) is False
     # exact 2-point drops whose float subtraction lands just above 2.0
-    assert reasoning_guard(32.2, 30.2) is True
-    assert reasoning_guard(4.4, 2.4) is True
+    assert reasoning_guard_pct(32.2, 30.2) is True
+    assert reasoning_guard_pct(4.4, 2.4) is True
     # percentages from item counts on the 500-item reasoning set: 10 items is 2 points
     n = 500
-    assert all(reasoning_guard(100 * (k + 10) / n, 100 * k / n) for k in range(n - 9))
-    assert not any(reasoning_guard(100 * (k + 11) / n, 100 * k / n) for k in range(n - 10))
+    assert all(reasoning_guard_pct(100 * (k + 10) / n, 100 * k / n) for k in range(n - 9))
+    assert not any(reasoning_guard_pct(100 * (k + 11) / n, 100 * k / n) for k in range(n - 10))
 
 
 def test_verdict_uses_interval_bounds():

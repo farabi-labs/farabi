@@ -63,6 +63,7 @@ def _extract_params(
 ) -> list[tuple[str, str]] | None:
     """Extract parameter pairs respecting CDATA, failing on unclosed or nested tags."""
     pairs: list[tuple[str, str]] = []
+    seen = set()
     pos = 0
     length = len(body)
     while pos < length:
@@ -73,6 +74,9 @@ def _extract_params(
         if match is None:
             return None
         key = match.group(1)
+        if key in seen:
+            return None
+        seen.add(key)
         val_start = match.end()
         ws_pos = val_start
         while ws_pos < length and body[ws_pos].isspace():
@@ -134,8 +138,10 @@ def parse_function_name(
     raw: str, tools: list[dict] | None = None, *, mode: str = "strict-v1"
 ) -> tuple[list[ToolCall], bool]:
     _validate_mode(mode)
-    calls, malformed = [], False
-    for name, body, closed in _NAME_FUNC.findall(raw):
+    matches = _NAME_FUNC.findall(raw)
+    malformed = len(matches) != len(re.findall(r"<function\b", raw))
+    calls = []
+    for name, body, closed in matches:
         if not closed:
             malformed = True
             continue

@@ -4,6 +4,7 @@ Item format, one JSON object per line:
 {"id", "messages", "tools", "gold": [{"name", "arguments"}], "split": "dev"|"heldout"}
 """
 
+from decimal import Decimal, InvalidOperation
 import json
 import re
 from pathlib import Path
@@ -55,13 +56,21 @@ def score_call(
     if len(pred) != len(gold):
         return 0.0
     if alternatives:
-        left = list(pred)
-        for g in gold:
-            hit = next((p for p in left if _call_fits(p, g, norm_mode)), None)
-            if hit is None:
-                return 0.0
-            left.remove(hit)
-        return 1.0
+        # An earlier flexible gold call may need to give up its first match.
+        edges = [[j for j, p in enumerate(pred) if _call_fits(p, g, norm_mode)] for g in gold]
+        assigned: dict[int, int] = {}
+
+        def match(i: int, seen: set[int]) -> bool:
+            for j in edges[i]:
+                if j in seen:
+                    continue
+                seen.add(j)
+                if j not in assigned or match(assigned[j], seen):
+                    assigned[j] = i
+                    return True
+            return False
+
+        return float(all(match(i, set()) for i in range(len(gold))))
     for p, g in zip(pred, gold):
         if p.name != g["name"] or _norm(p.arguments) != _norm(g["arguments"]):
             return 0.0
@@ -82,7 +91,7 @@ def run_toolcall(
         result = gen.generate(item["messages"], item["tools"], MAX_NEW_TOKENS, seed)
         alt = bool(item.get("gold_alternatives"))
         scores.append(
-            0.0 if result.malformed else score_call(result.tool_calls, item["gold"], alt, norm_mode=norm_mode)
+            0.0 if result.malformed or not result.text.strip() else score_call(result.tool_calls, item["gold"], alt, norm_mode=norm_mode)
         )
     return scores
 
@@ -115,10 +124,15 @@ def _norm(value):
     if isinstance(value, bool):
         return ("bool", value)
     if isinstance(value, (int, float)):
-        return ("num", float(value))
+        return ("num", Decimal(str(value)))
     if isinstance(value, str):
         text = value.strip()
-        return ("num", float(text)) if _NUMBER.fullmatch(text) else ("str", text)
+        if _NUMBER.fullmatch(text):
+            try:
+                return ("num", Decimal(text))
+            except InvalidOperation:
+                pass
+        return ("str", text)
     return value
 
 

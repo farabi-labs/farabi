@@ -12,6 +12,7 @@ import re
 from dataclasses import dataclass
 from typing import Callable
 
+from farabi.eval.reasoning import _extract_number
 from farabi.eval.sandbox.tools import Sandbox
 
 FAMILIES = ("ledger", "lookup", "compute", "program", "fix")
@@ -62,8 +63,8 @@ def _read(sb: Sandbox, path: str) -> str | None:
 def _last_number(text: str | None) -> float | None:
     if text is None:
         return None
-    found = re.findall(r"-?\d+(?:\.\d+)?", re.sub(r"(?<=\d),(?=\d{3})", "", text))
-    return float(found[-1]) if found else None
+    number = _extract_number(text)
+    return float(number) if number is not None else None
 
 
 def _lines(text: str | None) -> list[str] | None:
@@ -86,8 +87,8 @@ def _ledger(rng: random.Random):
         (sb.root / decoy[0]).write_text(f"item: old stock\namount: {decoy[1]}\n")
 
     def check(sb: Sandbox, answer: str) -> bool:
-        written = _last_number(_read(sb, "summary.txt"))
-        return written == total and _last_number(answer) == total
+        written = (_read(sb, "summary.txt") or "").strip()
+        return written in {str(total), f"{total:,}"} and _last_number(answer) == total
 
     prompt = ("Each file in the ledger/ folder records one purchase. Add up the `amount` values of all of "
               "them, write the total to summary.txt (just the number), and reply with the total.")
@@ -119,7 +120,10 @@ def _lookup(rng: random.Random):
 
     def check(sb: Sandbox, answer: str) -> bool:
         said = lambda x: re.search(rf"(?<![\w-]){re.escape(x)}(?![\w-])", answer, re.I) is not None
-        return said(right) and not any(said(x) for x in wrong)
+        required = {f"Project {projects[0]}", people[0]}
+        if hops == 3:
+            required.add(f"{cities[0]} office")
+        return required <= sb.search_hits and said(right) and not any(said(x) for x in wrong)
 
     return prompt, setup, check, hops + 1
 
@@ -148,8 +152,12 @@ def _compute(rng: random.Random):
         (sb.root / "inputs.txt").write_text("\n".join(lines) + "\n")
 
     def check(sb: Sandbox, answer: str) -> bool:
-        written, said = _last_number(_read(sb, "result.txt")), _last_number(answer)
-        return written is not None and said is not None and abs(written - expected) < 0.006 and abs(said - expected) < 0.006
+        written = (_read(sb, "result.txt") or "").strip()
+        return (
+            re.fullmatch(r"\d+(?:\.\d{1,2})?", written) is not None
+            and float(written) == expected
+            and _last_number(answer) == expected
+        )
 
     prompt = (f"Using the values in inputs.txt, compute `{formula}`. Write the result rounded to 2 decimal "
               "places to result.txt and reply with it.")
@@ -220,11 +228,14 @@ def _fix(rng: random.Random):
         (sb.root / "notes.txt").write_text(note)
 
     def check(sb: Sandbox, answer: str) -> bool:
+        paths = {str(p.relative_to(sb.root)) for p in sb.root.rglob("*")}
+        if paths != {*files, "config", "notes.txt"}:
+            return False
         for path, text in files.items():
             if _lines(_read(sb, path)) != _lines(text.replace(f"port = {old}\n", f"port = {new}\n")):
                 return False
-        named = all(re.search(rf"\b{svc}\b", answer, re.I) for svc in changed)
-        return _read(sb, "notes.txt") == note and named
+        named = set(re.findall(r"\b([\w-]+)\.ini\b", answer, re.I))
+        return _read(sb, "notes.txt") == note and named == set(changed)
 
     prompt = (f"Port {old} has been retired. In every file under config/ that sets `port = {old}`, change "
               f"it to `port = {new}`. Leave everything else unchanged, and reply with the names of the files "
