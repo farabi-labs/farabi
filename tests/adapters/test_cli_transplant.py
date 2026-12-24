@@ -370,3 +370,61 @@ def test_cli_transplant_verify_parity_cpu_writes_parity_passed(
     prov = json.loads((out_dir / "provenance.json").read_text(encoding="utf-8"))
     assert prov["parity_passed"] is True
     assert prov["parity"]["passed"] is True
+
+
+def test_cli_distill_node_validates_args_before_loading_donor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import farabi.adapters.package
+
+    pkg_dir = _write_tiny_package(tmp_path)
+    profile_path = tmp_path / "tiny-cpu.yaml"
+    profile_path.write_text(_TINY_PROFILE_YAML, encoding="utf-8")
+    data_path = tmp_path / "corpus.txt"
+    data_path.write_bytes(bytes((i * 37 + (i // 16) * 13) % 256 for i in range(512)))
+
+    monkeypatch.setattr(
+        farabi.adapters.package,
+        "load_graph_package",
+        lambda *a, **kw: (_ for _ in ()).throw(
+            AssertionError("load_graph_package must not be called on invalid args")
+        ),
+    )
+
+    def _base(**overrides: str) -> list[str]:
+        opts = {
+            "--package": str(pkg_dir),
+            "--profile": str(profile_path),
+            "--node": "attn_1",
+            "--plugin": "causal_conv",
+            "--kind": "mixer",
+            "--plugin-config": json.dumps({"d_model": 64, "kernel_size": 4, "expansion": 2}),
+            "--data": str(data_path),
+            "--steps": "1",
+            "--seq-len": "16",
+            "--batch-size": "4",
+            "--device": "cpu",
+            "--cache-dir": str(tmp_path / "cache"),
+            "--out": str(tmp_path / "out.safetensors"),
+        }
+        opts.update(overrides)
+        argv = ["distill", "node"]
+        for k, v in opts.items():
+            argv.extend([k, v])
+        return argv
+
+    bad_cases = [
+        {"--steps": "0"},
+        {"--lr": "0"},
+        {"--cosine-weight": "-0.1"},
+        {"--max-minutes": "0"},
+        {"--device": "bogus_device"},
+        {"--plugin-config": "{not valid json"},
+        {"--node": "missing_node"},
+        {"--plugin": "nonexistent_plugin"},
+    ]
+    for override in bad_cases:
+        rc = main(_base(**override))
+        assert rc == 2, f"expected rc=2 for {override}, got {rc}"
+        err = capsys.readouterr().err
+        assert "farabi distill node:" in err, f"missing stderr message for {override}: {err!r}"

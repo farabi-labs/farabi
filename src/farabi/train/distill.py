@@ -169,16 +169,14 @@ def _capture_split(
                 f"Node {node_id!r} activation shape mismatch: "
                 f"input={tuple(input_x.shape)} vs output={tuple(output_y.shape)}"
             )
-        if not torch.isfinite(input_x).all() or not torch.isfinite(output_y).all():
+        input_cast = input_x.detach().to(device="cpu", dtype=target_dtype).contiguous()
+        output_cast = output_y.detach().to(device="cpu", dtype=target_dtype).contiguous()
+        if not torch.isfinite(input_cast).all() or not torch.isfinite(output_cast).all():
             raise FloatingPointError(
-                f"Node {node_id!r} produced non-finite activations during {split_name} capture"
+                f"Node {node_id!r} produced non-finite activations during {split_name} capture "
+                f"(after cast to {target_dtype})"
             )
-        captured.append(
-            (
-                input_x.detach().to(device="cpu", dtype=target_dtype).contiguous(),
-                output_y.detach().to(device="cpu", dtype=target_dtype).contiguous(),
-            )
-        )
+        captured.append((input_cast, output_cast))
 
     handle = target_node.register_forward_hook(_hook)
     try:
@@ -577,7 +575,10 @@ def _distill_inner(
     weights_path = Path(out_weights_path)
     weights_path.parent.mkdir(parents=True, exist_ok=True)
     save_file(
-        {k: v.detach().cpu().contiguous() for k, v in student.state_dict().items()},
+        {
+            k: v.detach().cpu().clone(memory_format=torch.contiguous_format)
+            for k, v in student.state_dict().items()
+        },
         str(weights_path),
     )
 
@@ -654,11 +655,13 @@ def distill_node_local(
         if estimator is not None:
             hint = estimator(cfg.replacement_config, "fp32")
             weights_mib = (hint.param_count * 4.0) / float(2**20)
-            if device.type == "cuda" and weights_mib > profile.vram_budget_mib:
+            estimated_train_mib = 4.0 * weights_mib + profile.idle_context_mib
+            if device.type == "cuda" and estimated_train_mib > profile.vram_budget_mib:
                 raise ValueError(
                     f"Replacement node ({cfg.replacement_kind}/{cfg.replacement_plugin}) "
-                    f"fp32 weights ({weights_mib:.1f} MiB) exceed profile "
-                    f"{profile.id!r} budget ({profile.vram_budget_mib} MiB)"
+                    f"fp32 training estimate ({estimated_train_mib:.1f} MiB = 4x "
+                    f"{weights_mib:.1f} MiB weights/grads/AdamW + {profile.idle_context_mib:.1f} MiB "
+                    f"idle) exceeds profile {profile.id!r} budget ({profile.vram_budget_mib} MiB)"
                 )
 
         if device.type == "cuda":

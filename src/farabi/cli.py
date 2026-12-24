@@ -12,6 +12,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="farabi", description="Farabi micro-lab")
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = parser.add_subparsers(dest="command")
+    _add_export(sub)
+    _add_agent(sub)
     _add_eval(sub)
     _add_graph(sub)
     _add_plugins(sub)
@@ -25,10 +27,143 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _add_export(sub) -> None:
+    p = sub.add_parser("export", help="retarget a graph package to a hardware profile")
+    p.add_argument("--package", type=Path, required=True)
+    p.add_argument("--profile", type=Path, required=True)
+    p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--precision", choices=("bf16", "fp32"))
+    p.add_argument("--placement")
+    p.add_argument("--copy-tokenizer-from")
+    p.add_argument("--local-files-only", action="store_true")
+    p.set_defaults(func=_export)
+
+
+def _export(args) -> int:
+    from tempfile import TemporaryDirectory
+
+    from farabi.adapters import export_graph_package
+    from farabi.profiles import load_profile
+
+    profile = load_profile(args.profile)
+    with TemporaryDirectory() as tmp:
+        assets = []
+        if args.copy_tokenizer_from:
+            from transformers import AutoTokenizer
+
+            tokenizer = AutoTokenizer.from_pretrained(
+                args.copy_tokenizer_from, local_files_only=args.local_files_only
+            )
+            tokenizer.save_pretrained(tmp)
+            assets = list(Path(tmp).iterdir())
+        out = export_graph_package(args.package, out_dir=args.out, target_profile=profile,
+                                   precision=args.precision, placement=args.placement,
+                                   extra_files=assets)
+    print(json.dumps({"package": str(out), "target_profile": profile.id}))
+    return 0
+
+
+def _add_agent(sub) -> None:
+    p = sub.add_parser("agent", help="run a local tool-use agent")
+    run = p.add_subparsers(required=True).add_parser("run")
+    source = run.add_mutually_exclusive_group(required=True)
+    source.add_argument("--model", help="Hugging Face model id")
+    source.add_argument("--package", type=Path, help="graph package containing tokenizer.json")
+    run.add_argument("--precision", choices=("bf16", "8bit", "4bit"))
+    run.add_argument("--profile", type=Path, help="hardware profile override for this run")
+    run.add_argument("--prompt", required=True)
+    run.add_argument("--sandbox", choices=("stdlib", "ml"), default="stdlib")
+    run.add_argument("--max-steps", type=int, default=12)
+    run.add_argument("--events", type=Path)
+    run.add_argument("--local-files-only", action="store_true")
+    run.set_defaults(func=_agent_run)
+
+
+def _agent_run(args) -> int:
+    from dataclasses import asdict
+    from tempfile import TemporaryDirectory
+
+    from farabi.agent.loop import AgentConfig, run_agent
+    from farabi.eval.ml_workflow.sandbox import MLSandbox
+    from farabi.eval.sandbox.tools import Sandbox
+    from farabi.gpu.meter import VramMeter
+    from farabi.gpu.queue import gpu_slot
+    from farabi.profiles import load_profile
+
+    if bool(args.model) != bool(args.precision):
+        raise ValueError("--precision is required with --model and defined by the graph with --package")
+    if args.max_steps < 1:
+        raise ValueError("--max-steps must be positive")
+    profile_path = args.profile
+    if args.package and profile_path is None:
+        from farabi.core.graph import load_graph_spec
+
+        target = load_graph_spec(args.package / "graph.yaml").target_profile
+        bundled = args.package / "profile.yaml"
+        if bundled.is_file():
+            profile_path = bundled
+        elif target != "8gb-laptop":
+            raise ValueError("Package lacks profile.yaml. Supply --profile for this target.")
+    profile = load_profile(profile_path or Path(__file__).parent / "profiles/builtins/8gb-laptop.yaml")
+    if args.package and args.profile is None and profile.id != target:
+        raise ValueError("Package profile disagrees with graph target")
+    with TemporaryDirectory() as tmp, gpu_slot("agent run"):
+        sandbox = (MLSandbox if args.sandbox == "ml" else Sandbox)(Path(tmp))
+        with VramMeter() as meter:
+            if args.package:
+                from transformers import TokenizersBackend
+                from farabi.eval.formats import detect_format
+
+                from farabi.adapters import load_graph_package
+                from farabi.agent.graph_gen import GraphGenerator
+
+                tokenizer = TokenizersBackend.from_pretrained(str(args.package.resolve()), local_files_only=True)
+                template = tokenizer.get_chat_template(tools=sandbox.schemas()) if tokenizer.chat_template else None
+
+                def render(messages, tools):
+                    return tokenizer.apply_chat_template(
+                        messages, tools=tools, tokenize=False, add_generation_prompt=True,
+                        enable_thinking=False, chat_template=template,
+                    )
+
+                graph = load_graph_package(args.package, profile=profile, mode="decode")
+                uses_cuda = any(p.is_cuda for p in graph.parameters()) or any(
+                    b.is_cuda for b in graph.buffers()
+                )
+                gen = GraphGenerator(
+                    graph, encode=lambda text: tokenizer.encode(text, add_special_tokens=False),
+                    decode=lambda ids: tokenizer.decode(ids, skip_special_tokens=False),
+                    render_prompt=render if template else None, parser_fmt=detect_format(template),
+                    name=graph.spec.id, eos_token_id=tokenizer.eos_token_id,
+                    max_seq_len=profile.target_context,
+                )
+            else:
+                from farabi.models.hf import HFGenerator
+
+                uses_cuda = True  # HFGenerator loads its model with device_map="cuda".
+                gen = HFGenerator(args.model, args.precision, local_files_only=args.local_files_only)
+            result = run_agent(gen, sandbox, args.prompt, cfg=AgentConfig(max_steps=args.max_steps),
+                               events_path=args.events)
+        peak = meter.peak_mib if uses_cuda else 0.0
+        idle = meter.idle_context_mib if uses_cuda else 0.0
+        idle_source = meter.idle_context_source if uses_cuda else "cpu-only"
+        if idle_source == "unavailable":
+            idle = profile.idle_context_mib
+            idle_source = "hardware-profile"
+        total = peak + idle
+        print(json.dumps({**asdict(result), "peak_vram_mib": peak, "idle_context_source": idle_source,
+                          "idle_context_mib": idle, "total_estimated_mib": total}))
+        if total > profile.vram_budget_mib:
+            print(f"Agent exceeded VRAM budget of {profile.vram_budget_mib} MiB", file=sys.stderr)
+            return 1
+    return int(result.final_answer is None)
+
+
 def _add_eval(sub) -> None:
     p = sub.add_parser("eval", help="score one model on the evaluation suites")
     p.add_argument("--model", required=True, help="Hugging Face model id")
     p.add_argument("--precision", required=True, choices=["bf16", "8bit", "4bit"])
+    p.add_argument("--local-files-only", action="store_true")
     p.add_argument("--decoding", default="greedy", choices=["greedy", "sample"],
                    help="greedy repeats exactly (default); sample uses the model's own settings, seeded")
     p.add_argument("--thinking", action="store_true", help="let the model think before it answers (off by default)")
@@ -56,7 +191,8 @@ def _eval(args) -> int:
     try:
         report = run_eval(
             lambda: HFGenerator(
-                args.model, args.precision, args.decoding, args.thinking, parser_mode=args.parser_mode
+                args.model, args.precision, args.decoding, args.thinking, parser_mode=args.parser_mode,
+                local_files_only=args.local_files_only
             ),
             suites,
             args.split,
@@ -531,13 +667,16 @@ def _add_distill(sub) -> None:
 
 def _distill_node(args) -> int:
     import gc
+    import math
 
     import numpy as np
     import torch
 
     from farabi.adapters.package import load_graph_package
     from farabi.core.graph import load_graph_spec
+    from farabi.core.registry import REGISTRY
     from farabi.gpu.queue import gpu_slot
+    from farabi.plugins import register_builtin_plugins
     from farabi.profiles import load_profile
     from farabi.train.distill import (
         DistillConfig,
@@ -545,9 +684,25 @@ def _distill_node(args) -> int:
         distill_node_local,
     )
 
-    plugin_config = json.loads(args.plugin_config)
+    try:
+        plugin_config = json.loads(args.plugin_config)
+    except json.JSONDecodeError as exc:
+        print(f"farabi distill node: invalid --plugin-config JSON: {exc}", file=sys.stderr)
+        return 2
     if not isinstance(plugin_config, dict):
         print("farabi distill node: --plugin-config must be a JSON object", file=sys.stderr)
+        return 2
+    if args.steps <= 0:
+        print("farabi distill node: --steps must be > 0", file=sys.stderr)
+        return 2
+    if not math.isfinite(args.lr) or args.lr <= 0:
+        print("farabi distill node: --lr must be finite and > 0", file=sys.stderr)
+        return 2
+    if not math.isfinite(args.cosine_weight) or args.cosine_weight < 0:
+        print("farabi distill node: --cosine-weight must be finite and >= 0", file=sys.stderr)
+        return 2
+    if not math.isfinite(args.max_minutes) or args.max_minutes <= 0:
+        print("farabi distill node: --max-minutes must be finite and > 0", file=sys.stderr)
         return 2
     if args.seq_len < 1 or args.batch_size < 1:
         print("farabi distill node: --seq-len and --batch-size must be >= 1", file=sys.stderr)
@@ -555,19 +710,39 @@ def _distill_node(args) -> int:
     if not (0.0 < args.val_fraction < 1.0):
         print("farabi distill node: --val-fraction must be in (0, 1)", file=sys.stderr)
         return 2
+    try:
+        torch.device(args.device)
+    except (RuntimeError, ValueError) as exc:
+        print(f"farabi distill node: invalid --device {args.device!r}: {exc}", file=sys.stderr)
+        return 2
 
-    if args.tokenizer is not None:
-        from transformers import AutoTokenizer
-
-        tokenizer = AutoTokenizer.from_pretrained(args.tokenizer, local_files_only=True)
-        text = args.data.read_text(encoding="utf-8")
-        ids = tokenizer.encode(text, add_special_tokens=False)
-        tokens = torch.tensor(ids, dtype=torch.long)
-    else:
-        raw = np.fromfile(args.data, dtype=np.uint8)
-        tokens = torch.from_numpy(raw).long()
+    register_builtin_plugins()
+    try:
+        REGISTRY.get(args.kind, args.plugin)
+    except KeyError as exc:
+        print(f"farabi distill node: {exc}", file=sys.stderr)
+        return 2
 
     spec = load_graph_spec(args.package / "graph.yaml")
+    if args.node not in spec.nodes:
+        print(
+            f"farabi distill node: unknown node {args.node!r}; "
+            f"available nodes: {sorted(spec.nodes.keys())}",
+            file=sys.stderr,
+        )
+        return 2
+
+    donor_placements = [spec.encoder.placement]
+    donor_placements.extend(node.placement for node in spec.nodes.values())
+    donor_placements.extend(ro.placement for ro in spec.readouts.values())
+    if spec.memory is not None:
+        donor_placements.append(spec.memory.placement)
+    try:
+        donor_on_cuda = any(torch.device(p).type == "cuda" for p in donor_placements)
+    except (RuntimeError, ValueError) as exc:
+        print(f"farabi distill node: invalid donor placement in graph.yaml: {exc}", file=sys.stderr)
+        return 2
+
     provenance_path = args.package / "provenance.json"
     if not args.allow_unverified and (spec.origin == "transplant" or provenance_path.is_file()):
         if not provenance_path.is_file():
@@ -582,6 +757,17 @@ def _distill_node(args) -> int:
                 f"(parity_passed={provenance.get('parity_passed')!r}); "
                 "run 'farabi transplant --verify-parity' first or pass --allow-unverified"
             )
+
+    if args.tokenizer is not None:
+        from transformers import AutoTokenizer
+
+        tokenizer = AutoTokenizer.from_pretrained(args.tokenizer, local_files_only=True)
+        text = args.data.read_text(encoding="utf-8")
+        ids = tokenizer.encode(text, add_special_tokens=False)
+        tokens = torch.tensor(ids, dtype=torch.long)
+    else:
+        raw = np.fromfile(args.data, dtype=np.uint8)
+        tokens = torch.from_numpy(raw).long()
 
     vocab_size = spec.encoder.config.get("vocab_size")
     if isinstance(vocab_size, int) and len(tokens) > 0:
@@ -606,12 +792,6 @@ def _distill_node(args) -> int:
         raise ValueError("Corpus produced empty train or validation batches")
 
     profile = load_profile(args.profile)
-    donor_placements = [spec.encoder.placement]
-    donor_placements.extend(node.placement for node in spec.nodes.values())
-    donor_placements.extend(ro.placement for ro in spec.readouts.values())
-    if spec.memory is not None:
-        donor_placements.append(spec.memory.placement)
-    donor_on_cuda = any(torch.device(p).type == "cuda" for p in donor_placements)
 
     def _run_cache() -> None:
         donor = None

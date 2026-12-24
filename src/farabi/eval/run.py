@@ -5,9 +5,11 @@ data_dir holds one file per suite:
   reasoning.jsonl  items in the format of farabi.eval.reasoning
   sandbox.json     {"n_tasks": int, "seeds": [int, ...]}; every task is run once per seed.
                    The task set comes from generate_tasks(0, n) for dev and (1000, n) for heldout.
+  ml_workflow.json {"n_tasks": int, "seeds": [int, ...]}; runs inside the isolated `ml_bwrap` profile.
 """
 
 import json
+import tempfile
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -17,6 +19,13 @@ from typing import Callable, Literal
 
 from farabi.cards.schema import Result, load_card, record_result
 from farabi.eval.formats import PARSER_MODES
+from farabi.eval.ml_workflow import (
+    MLSandbox,
+    ML_HELDOUT_FROM_SEED,
+    ML_SANDBOX_PROFILE,
+    generate_ml_tasks,
+    run_ml_task,
+)
 from farabi.eval.provenance import build_provenance
 from farabi.eval.reasoning import EXTRACTOR_VERSION, load_reasoning, run_reasoning
 from farabi.eval.sandbox.loop import run_task
@@ -33,7 +42,8 @@ from farabi.gpu.profile import hardware_profile
 from farabi.gpu.meter import VramMeter, tokens_per_second
 from farabi.gpu.queue import DEFAULT_LOCK, gpu_slot
 
-SUITES = ("toolcall", "sandbox", "reasoning")
+SUITES = ("toolcall", "sandbox", "reasoning", "ml_workflow")
+STDLIB_SANDBOX_PROFILE = "stdlib-bwrap-v1"
 HELDOUT_LOG = Path("experiments") / "heldout_log.jsonl"  # relative to the working directory
 LOCK_PATH = DEFAULT_LOCK  # read at call time, so tests can point it elsewhere
 
@@ -87,9 +97,13 @@ def _load_suite(suite: str, split: str, data_dir: Path):
         items = load_items(data_dir / "toolcall.jsonl", split)
     elif suite == "reasoning":
         items = load_reasoning(data_dir / "reasoning.jsonl", split)
-    else:
+    elif suite == "sandbox":
         cfg = json.loads((data_dir / "sandbox.json").read_text())
         tasks = generate_tasks(HELDOUT_FROM_SEED if split == "heldout" else 0, cfg["n_tasks"])
+        items = [(task, seed) for task in tasks for seed in cfg["seeds"]]
+    else:
+        cfg = json.loads((data_dir / "ml_workflow.json").read_text())
+        tasks = generate_ml_tasks(ML_HELDOUT_FROM_SEED if split == "heldout" else 0, cfg["n_tasks"])
         items = [(task, seed) for task in tasks for seed in cfg["seeds"]]
     if not items:
         raise ValueError(f"suite {suite!r} has no {split} items in {data_dir}")
@@ -150,9 +164,10 @@ def _run_suite(
         return scores, transcripts, {}
     scores = []
     transcripts = []
+    runner = run_ml_task if suite == "ml_workflow" else run_task
     for task, seed in items:
         before = len(gen.records)
-        task_run = run_task(gen, task, seed)
+        task_run = runner(gen, task, seed)
         score = float(task_run.success)
         calls = gen.records[before:]
         scores.append(score)
@@ -174,7 +189,7 @@ def _run_suite(
         all_calls = [pc for t in turns for pc in t["parsed_calls"]]
         tool_errors = [tr for t in turns for tr in t["tool_results"] if tr.get("is_error")]
         transcripts.append({
-            "suite": "sandbox",
+            "suite": suite,
             "id": f"{task.id}:seed={seed}",
             "raw_text": calls[-1]["raw_text"] if calls else "",
             "parsed_calls": all_calls,
@@ -219,7 +234,17 @@ def run_eval(
     data = {s: _load_suite(s, split, Path(data_dir))[:limit] for s in suites}
     card_id = load_card(card_path).id if card_path is not None else None
     run_kind = "screen" if limit is not None else "full"
-    sandbox_profile = "stdlib-bwrap-v1" if "sandbox" in suites else None
+    sandbox_profiles: dict[str, str] = {}
+    if "sandbox" in suites:
+        sandbox_profiles["sandbox"] = STDLIB_SANDBOX_PROFILE
+    if "ml_workflow" in suites:
+        sandbox_profiles["ml_workflow"] = ML_SANDBOX_PROFILE
+    if len(sandbox_profiles) == 1:
+        sandbox_profile: str | None = next(iter(sandbox_profiles.values()))
+    elif len(sandbox_profiles) > 1:
+        sandbox_profile = "+".join(sandbox_profiles.values())
+    else:
+        sandbox_profile = None
 
     scores: dict[str, list[float]] = {}
     sub_metrics: dict[str, float] = {}
@@ -232,6 +257,18 @@ def run_eval(
         wall_start = time.time()
         mono_start = time.monotonic()
         try:
+            if "ml_workflow" in suites:
+                with tempfile.TemporaryDirectory() as root:
+                    probe = MLSandbox(Path(root)).run_python(
+                        "import os, numpy as np, torch\n"
+                        "assert os.environ['CUDA_VISIBLE_DEVICES'] == '' and not torch.cuda.is_available()\n"
+                        "assert np.arange(4).sum() == 6 and torch.ones(2).sum().item() == 2\n"
+                        "print('ml-ready')"
+                    )
+                if probe.strip() != "ml-ready":
+                    sandbox_profiles.clear()
+                    sandbox_profile = None
+                    raise ModelLoadError(f"ml_bwrap startup failed: {probe[:1000]}")
             raw_gen = gen_factory()
             decoding = getattr(raw_gen, "decoding", "unknown")
             thinking = bool(getattr(raw_gen, "thinking", False))
@@ -290,6 +327,7 @@ def run_eval(
         thinking=thinking,
         run_kind=run_kind,
         sandbox_profile=sandbox_profile,
+        sandbox_profiles=sandbox_profiles or None,
         wall_seconds=wall_seconds,
         monotonic_seconds=monotonic_seconds,
         idle_context_mib=meter.idle_context_mib,
