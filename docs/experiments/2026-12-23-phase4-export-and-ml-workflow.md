@@ -33,3 +33,5 @@ All four task transcripts were retained in `/tmp/farabi-phase4-eval/report.trans
 ## Validation and limits
 
 The full non-GPU suite passed after the Phase 4 implementation: 399 passed, 9 GPU tests deselected, with one Python `fork()` deprecation warning. Focused Task 5 tests passed (16 before the provenance follow-up and 10 after it). CUDA agent generation was not directly exercised by those unit tests; the Qwen GPU eval above exercised the existing HF generator and CPU sandbox suite.
+
+The targeted offline cached-model GPU test also passed: `TRANSFORMERS_OFFLINE=1 HF_HUB_OFFLINE=1 uv run --locked --no-sync pytest tests/models/test_hf.py -k 'generates_and_reports_tokens' -q` — 1 passed, 1 deselected in 8.95s. The deselected test intentionally requests a nonexistent remote model.
