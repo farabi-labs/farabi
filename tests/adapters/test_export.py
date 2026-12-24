@@ -29,7 +29,8 @@ def package(tmp_path):
     weights = build_model(spec).state_dict()
     del weights["readouts.lm_head.weight"]
     save_file(weights, src / "model.safetensors")
-    (src / "provenance.json").write_text(json.dumps({"git_sha": "original", "parity_passed": False}))
+    (src / "provenance.json").write_text(json.dumps({"git_sha": "original", "parity_passed": False,
+                                                      "precision": "fp32", "placement": "cpu"}))
     (src / "tokenizer.json").write_text("{}")
     return src
 
@@ -44,6 +45,8 @@ def test_retarget_and_cast(package, tmp_path):
     assert (out / "tokenizer.json").read_text() == "{}"
     assert (out / "card_summary.md").is_file()
     provenance = json.loads((out / "provenance.json").read_text())
+    assert provenance["precision"] == "bf16"
+    assert provenance["source_provenance"]["precision"] == "fp32"
     assert provenance["parity_passed"] is False
     assert provenance["source_provenance"]["git_sha"] == "original"
     weights = load_file(out / "model.safetensors")
@@ -71,6 +74,9 @@ def test_cli_export_end_to_end(package, tmp_path, capsys):
                  "--placement", "cuda", "--out", str(out)]) == 0
     assert json.loads(capsys.readouterr().out)["target_profile"] == "80gb-h100"
     assert load_graph_spec(out / "graph.yaml").encoder.placement == "cuda"
+    provenance = json.loads((out / "provenance.json").read_text())
+    assert provenance["placement"] == "cuda"
+    assert provenance["source_provenance"]["placement"] == "cpu"
 
 
 def test_source_parity_and_no_overwrite(package, tmp_path):
@@ -114,3 +120,22 @@ def test_offline_agent_cli(tmp_path, monkeypatch, capsys):
     assert len(events.read_text().splitlines()) == 3
     for loader in (model_loader, tokenizer_loader):
         assert loader.call_args.kwargs["local_files_only"] is True
+
+
+def test_cpu_package_agent_vram(package, monkeypatch, capsys):
+    from contextlib import nullcontext
+
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+
+    from farabi.agent.graph_gen import GraphGenerator
+    from farabi.eval.types import GenResult
+    from farabi.gpu import queue
+
+    Tokenizer(WordLevel({"<unk>": 0}, unk_token="<unk>")).save(str(package / "tokenizer.json"))
+    monkeypatch.setattr(queue, "gpu_slot", lambda job: nullcontext())
+    monkeypatch.setattr(GraphGenerator, "generate", lambda *args: GenResult("done", [], False, 1, 0.1))
+    assert main(["agent", "run", "--package", str(package), "--prompt", "say done"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["idle_context_source"] == "cpu-only"
+    assert payload["total_estimated_mib"] == payload["idle_context_mib"] == 0

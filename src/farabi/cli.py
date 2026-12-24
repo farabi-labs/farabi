@@ -105,6 +105,9 @@ def _agent_run(args) -> int:
 
                 tokenizer = Tokenizer.from_file(str(args.package / "tokenizer.json"))
                 graph = load_graph_package(args.package, profile=profile, mode="decode")
+                uses_cuda = any(p.is_cuda for p in graph.parameters()) or any(
+                    b.is_cuda for b in graph.buffers()
+                )
                 config_file = args.package / "tokenizer_config.json"
                 config = json.loads(config_file.read_text()) if config_file.exists() else {}
                 eos = config.get("eos_token")
@@ -118,14 +121,18 @@ def _agent_run(args) -> int:
             else:
                 from farabi.models.hf import HFGenerator
 
+                uses_cuda = True  # HFGenerator loads its model with device_map="cuda".
                 gen = HFGenerator(args.model, args.precision, local_files_only=args.local_files_only)
             result = run_agent(gen, sandbox, args.prompt, cfg=AgentConfig(max_steps=args.max_steps),
                                events_path=args.events)
-        idle = meter.idle_context_mib
-        if meter.idle_context_source == "unavailable":
+        peak = meter.peak_mib if uses_cuda else 0.0
+        idle = meter.idle_context_mib if uses_cuda else 0.0
+        idle_source = meter.idle_context_source if uses_cuda else "cpu-only"
+        if idle_source == "unavailable":
             idle = profile.idle_context_mib
-        total = meter.peak_mib + idle
-        print(json.dumps({**asdict(result), "peak_vram_mib": meter.peak_mib,
+            idle_source = "hardware-profile"
+        total = peak + idle
+        print(json.dumps({**asdict(result), "peak_vram_mib": peak, "idle_context_source": idle_source,
                           "idle_context_mib": idle, "total_estimated_mib": total}))
         if total > profile.vram_budget_mib:
             print(f"Agent exceeded VRAM budget of {profile.vram_budget_mib} MiB", file=sys.stderr)

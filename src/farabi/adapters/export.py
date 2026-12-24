@@ -74,6 +74,9 @@ def export_graph_package(
         raise ValueError("Expected a provenance JSON object")
     provenance = {**source, **collect_git_state(), "source_provenance": source,
                   "exported_from_profile": source_profile, "retargeted_to_profile": target_profile.id}
+    for field in ("precision", "placement"):
+        values = sorted({getattr(node, field) for node in _nodes(spec)})
+        provenance[field] = values[0] if len(values) == 1 else values
     if changed and provenance.get("parity_passed") is True:
         provenance["parity_passed"] = None
     if spec.source_weights and "donor_id" in spec.source_weights:
