@@ -35,3 +35,24 @@ All four task transcripts were retained in `/tmp/farabi-phase4-eval/report.trans
 The full non-GPU suite passed after the Phase 4 implementation: 399 passed, 9 GPU tests deselected, with one Python `fork()` deprecation warning. Focused Task 5 tests passed (16 before the provenance follow-up and 10 after it). CUDA agent generation was not directly exercised by those unit tests; the Qwen GPU eval above exercised the existing HF generator and CPU sandbox suite.
 
 The targeted offline cached-model GPU test also passed: `TRANSFORMERS_OFFLINE=1 HF_HUB_OFFLINE=1 uv run --locked --no-sync pytest tests/models/test_hf.py -k 'generates_and_reports_tokens' -q` — 1 passed, 1 deselected in 8.95s. The deselected test intentionally requests a nonexistent remote model.
+
+## Review of the original zeros (December 24)
+
+The original 0/4 stands. I replayed all five saved assistant turns from the four
+seed-0 transcripts through the updated checkers with real CPU bubblewrap. All
+four scores and turn counts matched. This replay used the saved text without
+resampling Qwen or replacing the original card.
+
+- Data hygiene made no calls and wrote no report or CSV. Header order could
+  never affect this response.
+- Training made one Python call. The saved traceback and replay both reached
+  line 17 of the submitted code after importing Torch and raised a NameError
+  for undefined `dataset`. The response never edited train.py. The original
+  training script ran during replay and failed the metrics check.
+- Experiment comparison made no calls and wrote no decision.
+- Profiling made no calls and left work.py unchanged. Replay measured 36.93 ms
+  versus 35.15 ms for the reference, short of the required twofold speedup.
+
+The original transcripts lack separate checker startup logs. Replay establishes
+that the submissions fail even with working dependencies and order-independent
+CSV validation. Neither reviewed defect explains a zero.

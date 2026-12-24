@@ -87,7 +87,7 @@ def run_ml_task(gen: Generator, task: MLTask, seed: int, max_steps: int = 12) ->
 
     start = time.perf_counter()
     with tempfile.TemporaryDirectory(prefix="farabi-ml-sandbox-") as tmp:
-        sb = MLSandbox(Path(tmp))
+        sb = MLSandbox(Path(tmp), strict_startup=True)
         task.setup(sb)
         result = run_agent(
             gen, sb, task.prompt,
@@ -214,7 +214,7 @@ def _data_hygiene(rng: random.Random, seed: int, idx: int, variant_idx: int):
                 rows = list(reader)
             except (OSError, ValueError, csv.Error):
                 return False
-            if reader.fieldnames != expected_keep_cols or len(rows) != len(ids):
+            if sorted(reader.fieldnames or []) != sorted(expected_keep_cols) or len(rows) != len(ids):
                 return False
             if {row["id"] for row in rows} != ids:
                 return False

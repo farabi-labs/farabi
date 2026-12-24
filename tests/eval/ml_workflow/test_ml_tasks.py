@@ -285,3 +285,41 @@ def test_profile_requires_fresh_script_output(tmp_path: Path, entrypoint: str) -
     assert (tmp_path / "output.json").is_file()
     work.write_text(source.split("def main()")[0] + entrypoint)
     assert not task.check(sb, "")
+
+
+def test_reordered_headers(tmp_path):
+    task = generate_ml_tasks(0, 1)[0]
+    sb = MLSandbox(tmp_path)
+    task.setup(sb)
+    _solve_reference(task, sb)
+    path = tmp_path / "train.csv"
+    rows = list(csv.reader(path.read_text().splitlines()))
+    with path.open("w") as f:
+        csv.writer(f).writerows(row[::-1] for row in rows)
+    assert task.check(sb, "done")
+    with path.open("w") as f:
+        csv.writer(f).writerows(row + row[:1] for row in rows)
+    assert not task.check(sb, "done")
+
+
+def test_unavailable_sandbox_cannot_score(tmp_path, monkeypatch):
+    monkeypatch.setattr(run_mod, "LOCK_PATH", tmp_path / "lock")
+    monkeypatch.setattr(MLSandbox, "run_python", lambda *_: "ERROR: namespace unavailable")
+    (tmp_path / "ml_workflow.json").write_text('{"n_tasks":1,"seeds":[0]}')
+    report = run_eval(lambda: FakeGenerator(["done"]), ["ml_workflow"], "dev", False, None, tmp_path)
+    assert report.status == "failed" and report.scores == {}
+    assert "namespace unavailable" in report.notes
+    assert report.provenance["sandbox_profile"] is None
+
+
+def test_late_sandbox_failure_aborts_scoring(tmp_path, monkeypatch):
+    monkeypatch.setattr(run_mod, "LOCK_PATH", tmp_path / "lock")
+    (tmp_path / "ml_workflow.json").write_text('{"n_tasks":2,"seeds":[0]}')
+
+    def factory():
+        monkeypatch.setattr("farabi.eval.ml_workflow.sandbox.shutil.which", lambda _: None)
+        return FakeGenerator(["done", "done"])
+
+    monkeypatch.setattr(run_mod, "MLSandbox", lambda root: type("Probe", (), {"run_python": lambda *_: "ml-ready"})())
+    with pytest.raises(RuntimeError, match="bubblewrap"):
+        run_eval(factory, ["ml_workflow"], "dev", False, None, tmp_path)

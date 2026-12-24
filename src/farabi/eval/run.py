@@ -9,6 +9,7 @@ data_dir holds one file per suite:
 """
 
 import json
+import tempfile
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -19,6 +20,7 @@ from typing import Callable, Literal
 from farabi.cards.schema import Result, load_card, record_result
 from farabi.eval.formats import PARSER_MODES
 from farabi.eval.ml_workflow import (
+    MLSandbox,
     ML_HELDOUT_FROM_SEED,
     ML_SANDBOX_PROFILE,
     generate_ml_tasks,
@@ -255,6 +257,18 @@ def run_eval(
         wall_start = time.time()
         mono_start = time.monotonic()
         try:
+            if "ml_workflow" in suites:
+                with tempfile.TemporaryDirectory() as root:
+                    probe = MLSandbox(Path(root)).run_python(
+                        "import os, numpy as np, torch\n"
+                        "assert os.environ['CUDA_VISIBLE_DEVICES'] == '' and not torch.cuda.is_available()\n"
+                        "assert np.arange(4).sum() == 6 and torch.ones(2).sum().item() == 2\n"
+                        "print('ml-ready')"
+                    )
+                if probe.strip() != "ml-ready":
+                    sandbox_profiles.clear()
+                    sandbox_profile = None
+                    raise ModelLoadError(f"ml_bwrap startup failed: {probe[:1000]}")
             raw_gen = gen_factory()
             decoding = getattr(raw_gen, "decoding", "unknown")
             thinking = bool(getattr(raw_gen, "thinking", False))

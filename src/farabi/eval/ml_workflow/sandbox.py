@@ -144,6 +144,7 @@ _source = sys.stdin.read()
 sys.stdin = open(os.devnull)
 _install()
 del _install, _CFG
+print("FARABI_READY", flush=True)
 exec(compile(_source, "<ml_sandbox>", "exec"), {"__name__": "__main__", "__builtins__": __builtins__})
 """
 
@@ -182,6 +183,10 @@ def _site_packages() -> list[str]:
     return paths
 
 
+class SandboxUnavailable(RuntimeError):
+    """The sandbox failed before submitted code could execute."""
+
+
 class MLSandbox:
     """CPU-only `ml_bwrap` sandbox mirroring the public interface of `Sandbox`."""
 
@@ -191,6 +196,7 @@ class MLSandbox:
         self,
         root: Path,
         *,
+        strict_startup: bool = False,
         timeout_s: int = DEFAULT_TIMEOUT_S,
         memory_bytes: int = DEFAULT_MEMORY_BYTES,
         file_bytes: int = DEFAULT_FILE_BYTES,
@@ -206,6 +212,7 @@ class MLSandbox:
             raise ValueError(f"max_procs must be >= 0, got {max_procs!r}")
         root.mkdir(parents=True, exist_ok=True)
         self.root = root.resolve()
+        self.strict_startup = strict_startup
         self.timeout_s = timeout_s
         self.memory_bytes = memory_bytes
         self.file_bytes = file_bytes
@@ -257,6 +264,8 @@ class MLSandbox:
                 out = getattr(self, call.name)(**call.arguments)
             except _Refused as exc:
                 out = f"ERROR: {exc}"
+            except SandboxUnavailable:
+                raise
             except Exception as exc:
                 out = f"ERROR: {type(exc).__name__}: {exc}"
         return out[:OUTPUT_LIMIT]
@@ -293,9 +302,17 @@ class MLSandbox:
         return "\n".join(sorted(found)) or "(no files)"
 
     def run_python(self, code: str) -> str:
+        try:
+            return self._execute(code)
+        except (OSError, subprocess.SubprocessError, SandboxUnavailable) as exc:
+            if self.strict_startup:
+                raise SandboxUnavailable(str(exc)) from exc
+            return f"ERROR: {exc}"
+
+    def _execute(self, code: str) -> str:
         bwrap = shutil.which("bwrap")
         if bwrap is None:
-            return "ERROR: run_python needs bubblewrap (bwrap) installed to confine the program"
+            raise SandboxUnavailable("run_python needs bubblewrap (bwrap) installed to confine the program")
         python = os.path.realpath(sys.executable)
         base_prefix = os.path.realpath(sys.base_prefix)
         venv_prefix = os.path.realpath(sys.prefix)
@@ -359,8 +376,14 @@ class MLSandbox:
             except subprocess.TimeoutExpired:
                 os.killpg(proc.pid, signal.SIGKILL)
                 proc.wait()
+                out.seek(0)
+                if out.readline(64) != b"FARABI_READY\n":
+                    raise SandboxUnavailable("ml_bwrap startup timed out")
                 return f"ERROR: timeout after {self.timeout_s} s"
             out.seek(0)
+            if out.readline(64) != b"FARABI_READY\n":
+                out.seek(0)
+                raise SandboxUnavailable("ml_bwrap startup failed: " + out.read(1000).decode(errors="replace"))
             text = out.read(OUTPUT_LIMIT * 4).decode("utf-8", errors="replace")
 
         if proc.returncode < 0:
