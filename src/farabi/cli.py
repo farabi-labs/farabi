@@ -70,6 +70,7 @@ def _add_agent(sub) -> None:
     source.add_argument("--model", help="Hugging Face model id")
     source.add_argument("--package", type=Path, help="graph package containing tokenizer.json")
     run.add_argument("--precision", choices=("bf16", "8bit", "4bit"))
+    run.add_argument("--profile", type=Path, help="hardware profile override for this run")
     run.add_argument("--prompt", required=True)
     run.add_argument("--sandbox", choices=("stdlib", "ml"), default="stdlib")
     run.add_argument("--max-steps", type=int, default=12)
@@ -93,29 +94,47 @@ def _agent_run(args) -> int:
         raise ValueError("--precision is required with --model and defined by the graph with --package")
     if args.max_steps < 1:
         raise ValueError("--max-steps must be positive")
-    profile = load_profile(Path(__file__).parent / "profiles/builtins/8gb-laptop.yaml")
+    profile_path = args.profile
+    if args.package and profile_path is None:
+        from farabi.core.graph import load_graph_spec
+
+        target = load_graph_spec(args.package / "graph.yaml").target_profile
+        bundled = args.package / "profile.yaml"
+        if bundled.is_file():
+            profile_path = bundled
+        elif target != "8gb-laptop":
+            raise ValueError("Package lacks profile.yaml. Supply --profile for this target.")
+    profile = load_profile(profile_path or Path(__file__).parent / "profiles/builtins/8gb-laptop.yaml")
+    if args.package and args.profile is None and profile.id != target:
+        raise ValueError("Package profile disagrees with graph target")
     with TemporaryDirectory() as tmp, gpu_slot("agent run"):
         sandbox = (MLSandbox if args.sandbox == "ml" else Sandbox)(Path(tmp))
         with VramMeter() as meter:
             if args.package:
-                from tokenizers import Tokenizer
+                from transformers import TokenizersBackend
+                from farabi.eval.formats import detect_format
 
                 from farabi.adapters import load_graph_package
                 from farabi.agent.graph_gen import GraphGenerator
 
-                tokenizer = Tokenizer.from_file(str(args.package / "tokenizer.json"))
+                tokenizer = TokenizersBackend.from_pretrained(str(args.package.resolve()), local_files_only=True)
+                template = tokenizer.get_chat_template(tools=sandbox.schemas()) if tokenizer.chat_template else None
+
+                def render(messages, tools):
+                    return tokenizer.apply_chat_template(
+                        messages, tools=tools, tokenize=False, add_generation_prompt=True,
+                        enable_thinking=False, chat_template=template,
+                    )
+
                 graph = load_graph_package(args.package, profile=profile, mode="decode")
                 uses_cuda = any(p.is_cuda for p in graph.parameters()) or any(
                     b.is_cuda for b in graph.buffers()
                 )
-                config_file = args.package / "tokenizer_config.json"
-                config = json.loads(config_file.read_text()) if config_file.exists() else {}
-                eos = config.get("eos_token")
-                if isinstance(eos, dict):
-                    eos = eos.get("content")
                 gen = GraphGenerator(
-                    graph, encode=lambda text: tokenizer.encode(text).ids, decode=tokenizer.decode,
-                    name=graph.spec.id, eos_token_id=tokenizer.token_to_id(eos) if eos else None,
+                    graph, encode=lambda text: tokenizer.encode(text, add_special_tokens=False),
+                    decode=lambda ids: tokenizer.decode(ids, skip_special_tokens=False),
+                    render_prompt=render if template else None, parser_fmt=detect_format(template),
+                    name=graph.spec.id, eos_token_id=tokenizer.eos_token_id,
                     max_seq_len=profile.target_context,
                 )
             else:

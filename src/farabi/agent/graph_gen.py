@@ -50,6 +50,7 @@ class GraphGenerator:
         encode: Callable[[str], list[int]],
         decode: Callable[[list[int]], str],
         name: str = "graph-model",
+        render_prompt: Callable[[list[dict], list[dict] | None], str] | None = None,
         parser_fmt: str = "json-tags",
         parser_mode: str = "strict-v1",
         eos_token_id: int | None = None,
@@ -66,6 +67,7 @@ class GraphGenerator:
         if max_seq_len is not None and max_seq_len < 1:
             raise ValueError(f"max_seq_len must be >= 1, got {max_seq_len!r}")
         self.model = model
+        self._render_prompt = render_prompt
         self._encode = encode
         self._decode = decode
         self.name = name
@@ -77,6 +79,8 @@ class GraphGenerator:
 
     def format_prompt(self, messages: list[dict], tools: list[dict] | None) -> str:
         """Render messages and optional tool schemas into a deterministic role-tagged prompt."""
+        if self._render_prompt is not None:
+            return self._render_prompt(messages, tools)
         parts: list[str] = []
         if tools:
             parts.append(f"<|tools|>\n{json.dumps(tools, separators=(',', ':'))}\n")

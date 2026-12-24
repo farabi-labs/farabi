@@ -98,7 +98,7 @@ def run_agent(
         turn_malformed = bool(result.malformed)
 
         if not result.tool_calls and not result.malformed:
-            answer = result.text
+            answer = result.text if result.text.strip() else None
         else:
             if result.malformed:
                 malformed_calls += 1
@@ -133,6 +133,8 @@ def run_agent(
         turns.append(turn_record)
         if emitter is not None:
             emitter.emit("agent_turn", turn_record)
+        if not result.tool_calls and not result.malformed and answer is None:
+            break
 
     elapsed = time.perf_counter() - start
     if answer is None:

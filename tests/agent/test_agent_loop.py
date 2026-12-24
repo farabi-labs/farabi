@@ -243,3 +243,10 @@ def test_single_token_context_has_no_room_for_a_completion() -> None:
     gen = GraphGenerator(model, encode=lambda _: [1, 2], decode=str, max_seq_len=1)
     result = gen.generate([], None, max_new_tokens=3, seed=0)
     assert (result.text, result.n_tokens) == ("", 0)
+
+
+@pytest.mark.parametrize("reply", ["", "   "])
+def test_blank_completion_fails_closed(tmp_path, reply):
+    result = run_agent(FakeGenerator([reply]), MLSandbox(tmp_path), "hello",
+                       checker=lambda *_: pytest.fail("blank answer reached checker"))
+    assert result.final_answer is None and result.success is False

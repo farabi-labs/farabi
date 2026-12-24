@@ -139,3 +139,40 @@ def test_cpu_package_agent_vram(package, monkeypatch, capsys):
     payload = json.loads(capsys.readouterr().out)
     assert payload["idle_context_source"] == "cpu-only"
     assert payload["total_estimated_mib"] == payload["idle_context_mib"] == 0
+
+
+def test_cast_removes_active_verification(package, tmp_path):
+    (package / "provenance.json").write_text('{"parity_passed":true,"parity":{"passed":true}}')
+    out = export_graph_package(package, out_dir=tmp_path / "out", precision="bf16",
+                               target_profile=load_profile(Path("profiles/16gb-consumer.yaml")))
+    record = json.loads((out / "provenance.json").read_text())
+    assert "parity" not in record
+    assert record["source_provenance"]["parity"]["passed"]
+
+
+@pytest.mark.parametrize("check", ["profile", "template"])
+def test_package_runtime_contract(package, tmp_path, monkeypatch, check):
+    from contextlib import nullcontext
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from farabi.agent import GraphGenerator
+    from farabi.eval.types import GenResult
+    from farabi.gpu import queue
+
+    Tokenizer(WordLevel({"<unk>": 0}, unk_token="<unk>")).save(str(package / "tokenizer.json"))
+    (package / "chat_template.jinja").write_text("CUSTOM <function= {{ messages[-1].content }} {{ tools[0].function.name }}")
+    profile = load_profile(Path("profiles/16gb-consumer.yaml"))
+    out = export_graph_package(package, out_dir=tmp_path / "out", target_profile=profile)
+    monkeypatch.setattr(queue, "gpu_slot", lambda job: nullcontext())
+
+    def generate(self, messages, tools, *args):
+        if check == "profile":
+            assert self.max_seq_len == profile.target_context
+        else:
+            assert self.format_prompt(messages, tools).startswith("CUSTOM <function= hello ")
+            calls, bad = self._parser("<tool_call><function=list_files></function></tool_call>", tools)
+            assert not bad and calls[0].name == "list_files"
+        return GenResult("done", [], False, 1, 0.1)
+
+    monkeypatch.setattr(GraphGenerator, "generate", generate)
+    assert main(["agent", "run", "--package", str(out), "--prompt", "hello"]) == 0

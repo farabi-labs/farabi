@@ -2,6 +2,9 @@
 
 from collections.abc import Sequence
 from copy import deepcopy
+from dataclasses import asdict
+
+import yaml
 import json
 from pathlib import Path
 import shutil
@@ -77,14 +80,18 @@ def export_graph_package(
     for field in ("precision", "placement"):
         values = sorted({getattr(node, field) for node in _nodes(spec)})
         provenance[field] = values[0] if len(values) == 1 else values
+    if changed:
+        provenance.pop("parity", None)
     if changed and provenance.get("parity_passed") is True:
         provenance["parity_passed"] = None
     if spec.source_weights and "donor_id" in spec.source_weights:
         provenance.setdefault("donor_id", spec.source_weights["donor_id"])
 
-    reserved = {"graph.yaml", "model.safetensors", "provenance.json", "card_summary.md"}
+    reserved = {"profile.yaml", "graph.yaml", "model.safetensors", "provenance.json", "card_summary.md"}
     assets = {}
-    for path in [*src.glob("tokenizer*"), *map(Path, extra_files)]:
+    for path in [*src.glob("tokenizer*"), *src.glob("chat_template.jinja"), *map(Path, extra_files)]:
+        if path.is_symlink():
+            raise ValueError(f"Refusing linked package asset: {path.name}")
         if not path.is_file():
             raise FileNotFoundError(path)
         if path.name in reserved or (path.name in assets and path.resolve() != assets[path.name]):
@@ -95,6 +102,7 @@ def export_graph_package(
     with TemporaryDirectory(dir=out.parent) as temp:
         stage = Path(temp) / "package"
         stage.mkdir()
+        (stage / "profile.yaml").write_text(yaml.safe_dump(asdict(target_profile)))
         save_graph_spec(spec, stage / "graph.yaml")
         save_file(weights, stage / "model.safetensors")
         (stage / "provenance.json").write_text(json.dumps(provenance, indent=2) + "\n")
