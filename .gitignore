@@ -8,3 +8,7 @@ checkpoints/
 .farabi/
 .pytest_cache/
 .idea/
+
+# Devin local config (machine-specific paths)
+.devin/mcp_config.json
+.devin/*.local.json
