@@ -1,0 +1,14 @@
+id: phase4-ml-workflow-qwen25-05b
+track: explore
+axis: baseline
+rung: probe
+hypothesis: >-
+  Qwen/Qwen2.5-0.5B-Instruct can run the four-task ml_workflow screen inside
+  the isolated CPU-only ml_bwrap profile, demonstrating explicit sandbox provenance
+  and bounded local agent execution while staying within the 8gb-laptop VRAM budget.
+change: Add Phase 4 ml_workflow suite and run a four-item screen on the cached Qwen donor.
+metric: screen/dev/ml_workflow accuracy, peak_vram_mib, tokens_per_s, wall_seconds, monotonic_seconds
+win_margin: All four tasks complete under ml_bwrap with accurate sandbox provenance and no CUDA visibility.
+gpu_budget_hours: 0.1
+baseline_id: null
+result: null
