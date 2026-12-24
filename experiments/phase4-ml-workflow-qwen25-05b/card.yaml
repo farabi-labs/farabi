@@ -2,13 +2,28 @@ id: phase4-ml-workflow-qwen25-05b
 track: explore
 axis: baseline
 rung: probe
-hypothesis: >-
-  Qwen/Qwen2.5-0.5B-Instruct can run the four-task ml_workflow screen inside
+hypothesis: Qwen/Qwen2.5-0.5B-Instruct can run the four-task ml_workflow screen inside
   the isolated CPU-only ml_bwrap profile, demonstrating explicit sandbox provenance
   and bounded local agent execution while staying within the 8gb-laptop VRAM budget.
-change: Add Phase 4 ml_workflow suite and run a four-item screen on the cached Qwen donor.
-metric: screen/dev/ml_workflow accuracy, peak_vram_mib, tokens_per_s, wall_seconds, monotonic_seconds
-win_margin: All four tasks complete under ml_bwrap with accurate sandbox provenance and no CUDA visibility.
+change: Add Phase 4 ml_workflow suite and run a four-item screen on the cached Qwen
+  donor.
+metric: screen/dev/ml_workflow accuracy, peak_vram_mib, tokens_per_s, wall_seconds,
+  monotonic_seconds
+win_margin: All four tasks complete under ml_bwrap with accurate sandbox provenance
+  and no CUDA visibility.
 gpu_budget_hours: 0.1
 baseline_id: null
-result: null
+result:
+  status: measured
+  scores:
+    screen/dev/ml_workflow: 0.0
+  peak_vram_mib: 1040.0
+  tokens_per_s: 64.77357497667032
+  gpu_hours: 0.008317691924722669
+  notes: '[screen] 4/4 tasks ran under ml_bwrap; score 0.0. wall=29.944s, monotonic=29.944s, reserved_peak=1040 MiB, idle telemetry unavailable (conservative total=1590 MiB using 550 MiB profile allowance), 64.77 tokens/s. Both optional kernels used torch-fallback. Raw report/transcripts retained under /tmp/farabi-phase4-eval. This is a smoke screen, not a paired verdict.'
+  verified_by: null
+  hardware:
+    gpu: NVIDIA GeForce RTX 5070 Laptop GPU
+    vram_mib: 8123
+    ram_gb: 15.3
+    torch: 2.15.0+cu134
