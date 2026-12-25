@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import nullcontext
 import importlib.util
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -11,7 +12,6 @@ from unittest.mock import Mock
 
 import pytest
 import torch
-from transformers import AutoModelForCausalLM, Qwen2Config, Qwen2ForCausalLM
 
 from farabi.eval.types import GenResult
 from farabi.gpu import queue
@@ -133,51 +133,89 @@ def test_package_loader_and_core_graph_do_not_import_kernels_or_hf() -> None:
 @pytest.mark.skipif(importlib.util.find_spec("kernels") is None, reason="kernels package not installed")
 def test_from_pretrained_use_kernels_false_skips_kernelize_on_saved_tiny_qwen2(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from transformers.integrations import hub_kernels
-
-    torch.manual_seed(13)
-    cfg = Qwen2Config(
-        hidden_size=32,
-        intermediate_size=64,
-        num_hidden_layers=1,
-        num_attention_heads=2,
-        num_key_value_heads=1,
-        vocab_size=64,
-        rope_theta=1e6,
-        rms_norm_eps=1e-6,
-        tie_word_embeddings=True,
-    )
-    tiny = Qwen2ForCausalLM(cfg).eval()
+    # Run in a fresh subprocess with offline & CPU-only env vars set BEFORE any
+    # transformers/huggingface_hub/kernels import, and use a pure recording stub so
+    # real kernelize / Hub resolution can never execute during this test.
     ckpt_dir = tmp_path / "tiny-qwen2"
-    tiny.save_pretrained(ckpt_dir)
+    script = """
+import json
+import sys
+from pathlib import Path
 
-    kernelize_calls: list[tuple[tuple, dict]] = []
-    orig_kernelize = hub_kernels._kernels_kernelize
+import torch
+from transformers import AutoModelForCausalLM, Qwen2Config, Qwen2ForCausalLM
+from transformers.integrations import hub_kernels
 
-    def _spy_kernelize(*args, **kwargs):
-        kernelize_calls.append((args, kwargs))
-        return orig_kernelize(*args, **kwargs)
+ckpt_dir = Path(sys.argv[1])
+torch.manual_seed(13)
+cfg = Qwen2Config(
+    hidden_size=32,
+    intermediate_size=64,
+    num_hidden_layers=1,
+    num_attention_heads=2,
+    num_key_value_heads=1,
+    vocab_size=64,
+    rope_theta=1e6,
+    rms_norm_eps=1e-6,
+    tie_word_embeddings=True,
+)
+tiny = Qwen2ForCausalLM(cfg).eval()
+tiny.save_pretrained(ckpt_dir)
 
-    monkeypatch.setattr(hub_kernels, "_kernels_kernelize", _spy_kernelize)
-    monkeypatch.setenv("USE_HUB_KERNELS", "YES")
-    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+calls = []
+def _recording_kernelize_stub(model, *args, **kwargs):
+    calls.append({"mode": str(kwargs.get("mode")), "device": kwargs.get("device")})
+    return model
 
-    loaded = AutoModelForCausalLM.from_pretrained(
-        ckpt_dir,
-        dtype=torch.float32,
-        local_files_only=True,
-        use_kernels=False,
+def _recording_register_stub(*args, **kwargs):
+    return None
+
+hub_kernels._kernels_kernelize = _recording_kernelize_stub
+hub_kernels.register_kernel_mapping_transformers = _recording_register_stub
+
+loaded_patched = AutoModelForCausalLM.from_pretrained(
+    ckpt_dir,
+    dtype=torch.float32,
+    local_files_only=True,
+    use_kernels=False,
+)
+assert loaded_patched.use_kernels is False, f"expected False, got {loaded_patched.use_kernels}"
+patched_calls = list(calls)
+
+loaded_default = AutoModelForCausalLM.from_pretrained(
+    ckpt_dir,
+    dtype=torch.float32,
+    local_files_only=True,
+)
+assert loaded_default.use_kernels is True, f"expected True, got {loaded_default.use_kernels}"
+default_calls = list(calls)
+
+import huggingface_hub.constants as hf_constants
+assert hf_constants.HF_HUB_OFFLINE is True, f"expected HF_HUB_OFFLINE=True, got {hf_constants.HF_HUB_OFFLINE}"
+print(json.dumps({
+    "hf_hub_offline": hf_constants.HF_HUB_OFFLINE,
+    "patched_calls": patched_calls,
+    "default_calls": default_calls,
+}))
+"""
+    env = {
+        **os.environ,
+        "CUDA_VISIBLE_DEVICES": "",
+        "HF_HUB_OFFLINE": "1",
+        "USE_HUB_KERNELS": "YES",
+    }
+    proc = subprocess.run(
+        [sys.executable, "-c", script, str(ckpt_dir)],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
     )
-    assert loaded.use_kernels is False
-    assert kernelize_calls == []
+    assert proc.returncode == 0, proc.stderr or proc.stdout
+    import json
 
-    # With use_kernels omitted and USE_HUB_KERNELS=YES, transformers>=5.25 calls kernelize.
-    loaded_default = AutoModelForCausalLM.from_pretrained(
-        ckpt_dir,
-        dtype=torch.float32,
-        local_files_only=True,
-    )
-    assert loaded_default.use_kernels is True
-    assert len(kernelize_calls) == 1
+    payload = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert payload["hf_hub_offline"] is True
+    assert payload["patched_calls"] == []
+    assert len(payload["default_calls"]) == 1
