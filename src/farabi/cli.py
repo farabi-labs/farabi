@@ -530,10 +530,12 @@ def _transplant(args) -> int:
         try:
             with meter:
                 modular_model = load_graph_package(pkg_dir, profile=profile, mode="eval")
+                # Disable Hub kernels so transformers>=5.25 preserves PyTorch parity and offline behavior.
                 hf_model = AutoModelForCausalLM.from_pretrained(
                     args.model,
                     dtype=torch_dtype,
                     local_files_only=args.local_files_only,
+                    use_kernels=False,
                 ).to(target_device)
                 hf_model.eval()
                 report = verify_logit_parity(

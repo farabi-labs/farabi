@@ -415,10 +415,12 @@ def transplant_hf_model(
     if errors:
         raise ValueError(f"Transplanted GraphSpec failed validation:\n- " + "\n- ".join(errors))
 
+    # Disable Hub kernels so transformers>=5.25 cannot download remote kernels or fail offline if moved to CUDA.
     hf_model = AutoModelForCausalLM.from_pretrained(
         model_id,
         dtype=torch_dtype,
         local_files_only=local_files_only,
+        use_kernels=False,
     )
     try:
         mapped = map_llama_like_state_dict(hf_model.state_dict(), spec)

@@ -331,6 +331,7 @@ def test_transplant_hf_model_writes_package_and_provenance(
     assert returned == out_dir
     assert captured_kwargs["dtype"] == torch.float32
     assert captured_kwargs["local_files_only"] is True
+    assert captured_kwargs["use_kernels"] is False
     assert (out_dir / "graph.yaml").exists()
     assert (out_dir / "model.safetensors").exists()
     prov = json.loads((out_dir / "provenance.json").read_text(encoding="utf-8"))
