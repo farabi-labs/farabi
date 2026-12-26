@@ -348,8 +348,14 @@ def test_cli_transplant_verify_parity_cpu_writes_parity_passed(
             del add_special_tokens
             return [b % 256 for b in text.encode("utf-8")[:8]]
 
+    model_load_kwargs: list[dict[str, object]] = []
+
+    def _fake_model(*a, **kw):
+        model_load_kwargs.append(dict(kw))
+        return tiny
+
     monkeypatch.setattr(transformers.AutoConfig, "from_pretrained", lambda *a, **kw: tiny.config)
-    monkeypatch.setattr(transformers.AutoModelForCausalLM, "from_pretrained", lambda *a, **kw: tiny)
+    monkeypatch.setattr(transformers.AutoModelForCausalLM, "from_pretrained", _fake_model)
     monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", lambda *a, **kw: _FakeTokenizer())
 
     rc = main([
@@ -364,6 +370,8 @@ def test_cli_transplant_verify_parity_cpu_writes_parity_passed(
         "--local-files-only",
     ])
     assert rc == 0
+    assert len(model_load_kwargs) == 2
+    assert all(kw.get("use_kernels") is False for kw in model_load_kwargs)
     payload = json.loads(capsys.readouterr().out)
     assert payload["parity"]["passed"] is True
     assert payload["parity"]["n_prompts"] == 2

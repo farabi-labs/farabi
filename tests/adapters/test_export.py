@@ -120,6 +120,7 @@ def test_offline_agent_cli(tmp_path, monkeypatch, capsys):
     assert len(events.read_text().splitlines()) == 3
     for loader in (model_loader, tokenizer_loader):
         assert loader.call_args.kwargs["local_files_only"] is True
+    assert model_loader.call_args.kwargs["use_kernels"] is False
 
 
 def test_cpu_package_agent_vram(package, monkeypatch, capsys):

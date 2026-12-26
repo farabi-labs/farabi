@@ -70,7 +70,14 @@ class HFGenerator:
         try:
             with gpu_slot(f"load:{self.name}"):
                 self.tokenizer = AutoTokenizer.from_pretrained(model_id, local_files_only=local_files_only)
-                self.model = AutoModelForCausalLM.from_pretrained(model_id, device_map="cuda", local_files_only=local_files_only, **kwargs)
+                # transformers>=5.25 defaults use_kernels=True, ignoring local_files_only and crashing offline on CUDA.
+                self.model = AutoModelForCausalLM.from_pretrained(
+                    model_id,
+                    device_map="cuda",
+                    local_files_only=local_files_only,
+                    use_kernels=False,
+                    **kwargs,
+                )
         except torch.OutOfMemoryError as e:
             raise ModelLoadError(f"{self.name}: CUDA out of memory: {e}") from e
         except OSError as e:
